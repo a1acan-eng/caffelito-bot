@@ -5447,6 +5447,9 @@ def op_register(db, shift_row, why=None):
         # kesilen ceza ne kimseye gider ne bir şey düzeltir — yalnız maaşını bozar.
         if get_role(db, int(sh.get("user_id") or 0)) == "owner":
             _why.append("владелец не штрафуется"); return None
+        # Global Coffee 7/24 çalışır, Caffelito'nun açılış kuralı orada yok (owner 2026-11-29).
+        if branch_brand(db, sh.get("branch_id")) == "global":
+            _why.append("Global Coffee: правило открытия не действует"); return None
         # Kişiye özel kapalı (owner 2026-10-04): stajyer ya da herhangi bir çalışan.
         try:
             _ofo = db.execute("SELECT COALESCE(op_fine_off,0) AS o FROM users WHERE user_id=?",
