@@ -23323,6 +23323,16 @@ async def web_image(request):
     return web.FileResponse(path)
 
 
+async def web_global_logo(request):
+    """Global Coffee logosu (owner 2026-11-29) — uygulama içi görsel; günlük önbellek."""
+    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nero", "global-logo.webp")
+    if not os.path.isfile(full):
+        return web.Response(status=404)
+    r = web.FileResponse(full)
+    r.headers["Cache-Control"] = "public, max-age=86400"
+    return _cors(r)
+
+
 async def web_ava(request):
     """/ava/<uid>.jpg?s=<imza> — çalışanın Telegram avatarı (önbellekten)."""
     try:
@@ -24218,6 +24228,7 @@ async def start_web_server(app):
         web.get("/health", web_health),
         web.get("/ava/{uid:\\d+}.jpg", web_ava),
         web.get("/app", web_app_current),
+        web.get("/global-logo.webp", web_global_logo),
         web.get("/nero/{path:.+}", web_nero),
         web.get("/{fname:.+\\.jpg}", web_image),
         web.get("/{fname:.+\\.png}", web_image),
