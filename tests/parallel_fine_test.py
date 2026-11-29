@@ -38,4 +38,11 @@ db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('opening_penalty', ?)", 
 db.commit()
 r3 = bot.op_register(db, mk(32, 'параллельная смена'))
 check(r3 is not None, 'paralel ama График planı 11:00 olan kişi 12:00 gelince kendi planına göre gecikme yazıldı')
+# Global Coffee şubesi: Caffelito açılış kuralı uygulanmaz (owner 2026-11-29).
+db.execute("UPDATE branches SET brand='global' WHERE id=2"); db.commit()
+why4 = []
+r4 = bot.op_register(db, mk(30, ''), why4)
+check(r4 is None, 'Global şubesinde 12:00 gelişe açılış cezası YOK')
+check(any('Global' in w for w in why4), 'sebep yazıldı: ' + '; '.join(why4))
+db.execute("UPDATE branches SET brand=NULL WHERE id=2"); db.commit()
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
