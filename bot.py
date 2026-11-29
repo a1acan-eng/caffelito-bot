@@ -903,6 +903,7 @@ def get_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, from_brand TEXT, to_brand TEXT, at TEXT)""")
     # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
     for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
+                      ("salary_categories", "brand TEXT"),
                       ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
@@ -1363,6 +1364,30 @@ def brand_moves_backfill(db):
     return n
 
 
+def salcat_brand_mig(db):
+    """Tek sefer (owner 2026-11-29): maaş kategorileri franchise'a ayrılır. Adında «global»
+    geçen → Global; şef/наблюдатель kategorisi → ikisinde de ('all'); geri kalan → Caffelito."""
+    if db.execute("SELECT 1 FROM meta WHERE k='salcat_brand_mig'").fetchone():
+        return 0
+    n = 0
+    for r in db.execute("SELECT id, name, COALESCE(slot_role,'barista') AS sr, brand FROM salary_categories").fetchall():
+        if r["brand"]:
+            continue
+        b = "global" if "global" in str(r["name"] or "").lower() else ("all" if r["sr"] == "observer" else None)
+        if b:
+            db.execute("UPDATE salary_categories SET brand=? WHERE id=?", (b, r["id"]))
+            n += 1
+    db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('salcat_brand_mig','1')")
+    db.commit()
+    return n
+
+
+def salcat_in_brand(cat_brand, brand):
+    """Kategori bu franchise'ta görünür mü: boş = Caffelito, 'all' = ikisi."""
+    cb = cat_brand or BRAND_DEFAULT
+    return cb == "all" or cb == brand
+
+
 class _Ledger:
     """Bir kişinin kayıtlarını franchise'a göre ayıran yardımcı (tek kişi, tek hesap)."""
     def __init__(self, db, uid, brand):
@@ -1482,6 +1507,8 @@ def brand_filter_payload(db, uid, payload):
             out.append(x)
         return out
     def fix(k, v):
+        if k == "sal_cats" and isinstance(v, list):
+            return [x for x in v if not isinstance(x, dict) or salcat_in_brand(x.get("brand"), brand)]
         if k == "branches":
             return [x for x in v if inB(x.get("id"))]
         if k in ("roster", "att", "open_shifts", "adv_pend", "kasa_reports"):
@@ -1529,7 +1556,7 @@ def brand_filter_payload(db, uid, payload):
                 v["guests"] = flist(v["guests"])
             return v
         return v
-    KEYS = {"branches", "roster", "att", "open_shifts", "adv_pend", "kasa_reports", "baristas", "kasa_index",
+    KEYS = {"sal_cats", "branches", "roster", "att", "open_shifts", "adv_pend", "kasa_reports", "baristas", "kasa_index",
             "shift_tpl", "shift_grid", "shift_rules", "slots", "cov_dash", "rep", "cps", "gdebt"}
     out = []
     allb = None
@@ -1638,7 +1665,7 @@ def get_salary_categories(db, only_active=False):
          "COALESCE(reserve_on,1) AS reserve_on,"
          "COALESCE(op_fine_on,1) AS op_fine_on,"
          "COALESCE(intern_days,0) AS intern_days,"
-         "active,sort_order "
+         "active,sort_order,brand "
          "FROM salary_categories")
     if only_active:
         q += " WHERE COALESCE(active,1)=1"
@@ -9792,7 +9819,8 @@ def shift_cash_pay(db, sid):
                 db.execute("UPDATE payments SET amount=?, period=? WHERE id=?", (max(0, amt), sh["period"], row["id"]))
                 db.commit()
             return amt
-        if not user_pay_daily(db, sh["user_id"]) or amt <= 0:
+        # Global Coffee'de SABİT (owner 2026-11-29): herkes her kapanışta maaşını alır.
+        if amt <= 0 or not (user_pay_daily(db, sh["user_id"]) or branch_brand(db, sh["branch_id"]) == "global"):
             return 0
         db.execute(
             "INSERT INTO payments (user_id, amount, period, paid_by, paid_by_name, paid_at, kind, note, shift_id, brand) "
@@ -11820,7 +11848,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                     "COALESCE(f.settled,0) AS settled, f.settled_at, COALESCE(f.settle_via,'') AS via, f.brand AS brand, "
                     "COALESCE(u.display_name,u.name) AS nm "
                     "FROM fines f LEFT JOIN users u ON u.user_id=f.user_id ORDER BY f.id DESC", (), 60)
-        _lo = _repq("SELECT l.id, l.amount, l.reason, l.status, l.created_at, COALESCE(u.display_name,u.name) AS nm "
+        _lo = _repq("SELECT l.id, l.amount, l.reason, l.status, l.created_at, l.barista_id AS luid, "
+                    "COALESCE(u.display_name,u.name) AS nm "
                     "FROM loans l LEFT JOIN users u ON u.user_id=l.barista_id ORDER BY l.id DESC", (), 60)
         # Franchise defteri: başka franchise'ın para kayıtları bu ekrana gelmez.
         _LBR = LEDGER_BRAND.get()
@@ -11835,6 +11864,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 _ti = [r for r in _ti if _lgr(r["tuid"]).row_ok(r, "created_at")]
                 _pa = [r for r in _pa if _lgr(r["puid"]).row_ok(r, "paid_at")]
                 _fi = [r for r in _fi if _lgr(r["uid"]).row_ok(r, "created_at")]
+                _lo = [r for r in _lo if _lgr(r["luid"]).row_ok(r, "created_at")]
             except Exception as e:
                 logger.warning(f"rep ledger: {e}")
     else:
@@ -15097,6 +15127,11 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             except Exception:
                 _prev = 0
             _elig = bool(barista_pay_info(db, target_id)["product_ok"])
+            # Global Coffee'de ürün bonusu yok (owner 2026-11-29).
+            _no_prod = view_brand(db, user.id) == "global"
+            if _no_prod:
+                _prev = 0
+                data = dict(data, product_sales=None)
             if _prev > 0:
                 _bid = user_branch_id(db, target_id)
                 _brow = db.execute("SELECT COALESCE(product_pct,5) AS p FROM branches WHERE id=?",
@@ -15483,6 +15518,11 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     (nm, rate, mn, nxt, desc, kpi, act, bsys, pb, dk, sr,
                      oton, oth, otm, ott, otv, (_mo["s"] if _mo else 0),
                      datetime.now(TZ).isoformat()))
+                # Franchise: Global ekranında açılan kategori Global'ındır (şef her ikisinde).
+                _vbc = view_brand(db, user.id)
+                _cbr = "all" if sr == "observer" else (_vbc if _vbc != BRAND_DEFAULT else None)
+                if _cbr:
+                    db.execute("UPDATE salary_categories SET brand=? WHERE id=(SELECT MAX(id) FROM salary_categories)", (_cbr,))
                 msg = f"✅ Категория «{nm}» создана."
             db.commit()
             # Saat ücreti burada belirlenir → günlükte tutar da görünsün.
@@ -16746,6 +16786,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 await update.message.reply_text("❌ Бариста не найден.")
                 return
             _per = data.get("period") or current_period()
+            if view_brand(db, user.id) == "global":
+                context.result = {"ok": False, "error": "В Global Coffee нет бонуса за товары."}
+                return
             try:
                 _rev = max(0, int(float(data.get("product_revenue") or 0)))
             except Exception:
@@ -23497,6 +23540,10 @@ async def setup_commands(app):
                     pass
     except Exception as e:
         logger.warning(f"overlap30 startup: {e}")
+    try:
+        salcat_brand_mig(get_db())
+    except Exception as e:
+        logger.warning(f"salcat_brand_mig startup: {e}")
     try:
         _nbm = brand_moves_backfill(get_db())
         if _nbm:

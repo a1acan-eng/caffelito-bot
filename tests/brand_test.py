@@ -110,5 +110,16 @@ _cf = json.loads(db.execute("SELECT val FROM meta WHERE k='order_catalog'").fetc
 _gl = json.loads(db.execute("SELECT val FROM meta WHERE k='order_catalog_global'").fetchone()['val'])
 check(_cf[0]['n'] == 'Кофе' and _gl[0]['n'] == 'Global', 'Global ekranında kaydedilen liste ayrı anahtara gitti, Caffelito\'nunki değişmedi')
 check(pay(1)['order_catalog'][0]['n'] == 'Global', 'Global ekranı kendi listesini görür')
+# Maaş kategorileri franchise'a ayrılır (owner 2026-11-29): Global'da yalnız Global + şef.
+for nm, sr in (('Бариста Категория 1', 'barista'), ('GLOBAL COFFEE', 'barista'), ('Шеф', 'observer')):
+    db.execute("INSERT INTO salary_categories (name,hourly_rate,active,slot_role) VALUES (?,10000,1,?)", (nm, sr))
+db.commit()
+bot.salcat_brand_mig(db)
+check(sorted(c['name'] for c in pay(1)['sal_cats']) == ['GLOBAL COFFEE', 'Шеф'], f"Global kategorileri: {[c['name'] for c in pay(1)['sal_cats']]}")
+act(1, {'action': 'salcat_save', 'name': 'Global Ночь', 'rate': 30000, 'slot_role': 'barista'})
+check('Global Ночь' in [c['name'] for c in pay(1)['sal_cats']], 'Global ekranında açılan kategori Global\'da')
+act(1, {'action': 'brand_switch', 'brand': 'caffelito'})
+_cn = [c['name'] for c in pay(1)['sal_cats']]
+check('Бариста Категория 1' in _cn and 'Шеф' in _cn and 'GLOBAL COFFEE' not in _cn and 'Global Ночь' not in _cn, f"Caffelito kategorileri: {_cn}")
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
 raise SystemExit(1 if FAIL else 0)
