@@ -29,6 +29,7 @@ def card(uid, who):
 def view(b):
     db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('brand_view_1', ?)", (b,)); db.commit()
 db = bot.get_db()
+db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('global_since', '2020-01-01T03:00:00')")  # bu test defter başlangıcıyla ilgilenmez
 for i, n in ((1, 'C5'), (3, 'Черняевка')):
     db.execute("INSERT OR REPLACE INTO branches (id,name,active,group_chat_id,sort_order) VALUES (?,?,1,?,?)", (i, n, f'-10{i}', i))
 db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (1,'Owner','owner',1,1,1)")

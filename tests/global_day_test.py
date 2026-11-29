@@ -1,0 +1,83 @@
+# Global Coffee (owner 2026-11-30): franchise kilidi, defter başlangıcı, «Закрыть сутки».
+# Çalıştırma: rm -f /tmp/gd.db; PYTHONPATH=. DB_PATH=/tmp/gd.db BOT_TOKEN=123:abc python tests/global_day_test.py
+import json, asyncio, bot
+from datetime import datetime, timedelta
+FAIL = []
+def check(c, m):
+    print(('  ok  ' if c else '  FAIL ') + m)
+    if not c: FAIL.append(m)
+SENT = []
+class FB:
+    async def send_message(self, *a, **k):
+        SENT.append(k.get('text') or (a[1] if len(a) > 1 else ''))
+        class M: message_id = len(SENT)
+        return M()
+    def __getattr__(self, n):
+        async def f(*a, **k): return None
+        return f
+def act(uid, p):
+    ctx = bot._ShimContext(FB(), {}, uid=uid)
+    asyncio.run(bot.handle_webapp_data(bot._ShimUpdate(FB(), uid, f'U{uid}', None, json.dumps(p)), ctx))
+    return getattr(ctx, 'result', None)
+db = bot.get_db()
+now = datetime.now(bot.TZ).replace(tzinfo=None)
+since = (now - timedelta(hours=30)).replace(microsecond=0)
+db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('global_since', ?)", (since.isoformat(),))
+db.execute("INSERT OR REPLACE INTO branches (id,name,active,group_chat_id,sort_order) VALUES (1,'C5',1,'-101',1)")
+db.execute("INSERT OR REPLACE INTO branches (id,name,active,group_chat_id,sort_order,brand,unpaid_win) VALUES (3,'Черняевка',1,'-103',3,'global',0)")
+db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (1,'Owner','owner',1,1,1)")
+for u, n in ((7, 'Xasanbey'), (8, 'Suhrob'), (9, 'Abdulatif')):
+    db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (?,?,'barista',1,1,3)", (u, n))
+db.commit()
+# 1) Franchise kilidi
+r = act(7, {'action': 'shift_start', 'branch_id': 1})
+check(r and r.get('ok') is False and 'франшиз' in (r.get('error') or ''), f"Global çalışanı Caffelito şubesinde açamaz ({r})")
+check(bot.get_active_shift(db, 7) is None, 'vardiya açılmadı')
+# 2) Defter başlangıcı: önceki vardiya ve onun maaşı Global'da sayılmaz
+def shift(uid, start, hours, end=True):
+    db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,start_time,branch_id,shift_role,rate) "
+               "VALUES (?,0,'{}',?,?,?,?,3,'barista',25000)", (uid, start.strftime('%Y-%m-%d'), start.strftime('%Y-%m'), start.isoformat(), start.isoformat()))
+    db.commit()
+old_start = since - timedelta(hours=6)
+shift(9, old_start, 0)
+db.execute("UPDATE shifts SET end_time=?, hours=6.4, hourly_pay=160500 WHERE user_id=9", ((since + timedelta(minutes=28)).isoformat(),))
+db.commit()
+sid_old = db.execute("SELECT id FROM shifts WHERE user_id=9").fetchone()[0]
+bot.shift_cash_pay(db, sid_old)
+s9 = bot.calc_summary(db, 9, None, brand='global')
+check(s9['paid'] == 0 and s9['hours'] == 0 and s9['net'] == 0, f"başlangıçtan önce açılan vardiya ve maaşı sayılmaz ({s9['paid']}, {s9['hours']}, {s9['net']})")
+# 3) Kişisel kapanış: Suhrob 12 saat, maaş anında
+shift(8, now - timedelta(hours=12), 0)
+sh8 = bot.end_shift(db, 8, {})
+p8 = db.execute("SELECT amount FROM payments WHERE shift_id=?", (sh8['id'],)).fetchone()
+check(p8 and p8['amount'] == 300000, f"kişisel kapanış: 12 saat × 25.000 = 300.000 kasadan ({p8 and p8['amount']})")
+check(sh8['period'] == bot.global_period(datetime.fromisoformat(sh8['start_time'])), 'Global dönem 03:00 sınırıyla yazıldı')
+s8 = bot.calc_summary(db, 8, None, brand='global')
+check(s8['paid'] == 300000 and s8['net'] == 0, f"kart: alınan 300.000, alacak 0 ({s8['paid']}, {s8['net']})")
+# 4) «Закрыть сутки»: Xasanbey vardiyadayken, vardiya kapanmadan
+check(act(7, {'action': 'shift_start', 'branch_id': 3}) is None or bot.get_active_shift(db, 7) is not None, 'Xasanbey Global\'da açtı')
+check(bot.get_active_shift(db, 7) is not None, 'vardiya açık')
+db.execute("INSERT INTO cashreports (user_id,user_name,date,period,created_at,branch_id,cups_total) VALUES (9,'A',?,?,?,3,0)",
+           ((now - timedelta(hours=24)).strftime('%Y-%m-%d'), now.strftime('%Y-%m'), (now - timedelta(hours=24)).isoformat()))
+db.commit()
+# önceki sutki raporu eski maaşı zaten kasadan düşmüştü (canlıdaki gibi)
+db.execute("UPDATE payments SET cr_id=(SELECT MAX(id) FROM cashreports) WHERE shift_id=?", (sid_old,))
+db.commit()
+SENT.clear()
+act(7, {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [{'n': 'Стакан 300', 'b': 131, 'r': 0, 'o': 90, 's': 41}],
+        'vyshlo': 1000000, 'na_sdachi': 0, 'itogo': 0, 'click': 0, 'payme': 0, 'karta': 0, 'terminal': 0, 'daily_pay': 0,
+        'expenses': [{'n': 'Вода', 'a': 25000}], 'note': ''})
+check(bot.get_active_shift(db, 7) is not None, 'sutki kapandı, Xasanbey\'in vardiyası AÇIK kaldı')
+cr = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()
+check(cr['user_id'] == 7 and cr['salary_out'] == 300000 and cr['kassa'] == 700000,
+      f"rapor: kasadan maaş 300.000 düşüldü (salary_out={cr['salary_out']}, kassa={cr['kassa']})")
+txt = bot.cash_report_group_text(db, cr)
+check('СУТОЧНЫЙ ОТЧЁТ — GLOBAL COFFEE' in txt and 'Сутки:' in txt and 'Зарплата из кассы' in txt and 'Suhrob' in txt,
+      'grup metni: suточный başlık, 24 saatlik aralık, kasadan maaş listesi')
+check(any('СУТОЧНЫЙ ОТЧЁТ' in (m or '') for m in SENT), 'gruba gönderildi')
+r = act(7, {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [], 'vyshlo': 0, 'expenses': [], 'note': ''})
+check(r and r.get('ok') is False and db.execute("SELECT COUNT(*) FROM cashreports WHERE branch_id=3").fetchone()[0] == 2,
+      'aynı saatte ikinci sutki raporu reddedildi')
+# Caffelito kasa raporu başlığı değişmedi
+check('СМЕННЫЙ ОТЧЁТ — CAFFELITO' in bot.cash_report_group_text(db, dict(cr, branch_id=1)), 'Caffelito raporu eskisi gibi')
+print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
