@@ -48,6 +48,13 @@ check([b['name'] for b in P['branches']] == ['C5', 'Magic'], f"owner Caffelito'd
 check({b['id'] for b in P['baristas']} == {1, 5, 6}, f"çalışanlar: Global'dakiler yok ({[b['n'] for b in P['baristas']]})")
 check({s['uid'] for s in P['rep']['shifts']} == {6} and {f['uid'] for f in P['rep']['fines']} == set(), 'rapor: Global vardiya/ceza yok')
 check(len(P['branches_x']) == 3, 'Между филиалами için tüm şubeler ayrıca var')
+check({b['id']: b['brand'] for b in P['branches_x']} == {1: 'caffelito', 2: 'caffelito', 3: 'global'},
+      f"branches_x franchise işaretini taşır ({[(b['id'], b['brand']) for b in P['branches_x']]})")
+# Barista Caffelito ekranından Global şubesine geçirilir → Caffelito listesinden çıkar
+act(1, {'action': 'assign_branch', 'target': 6, 'branch_id': 3})
+check(bot.user_home_brand(db, 6) == 'global' and 6 not in {b['id'] for b in pay(1)['baristas']}, 'Karina Global\'a geçti, Caffelito listesinden çıktı')
+act(1, {'action': 'assign_branch', 'target': 6, 'branch_id': 1})
+check(6 in {b['id'] for b in pay(1)['baristas']}, 'geri alındı')
 # Global'a geçiş: PIN yok → reddedilir
 r = act(1, {'action': 'brand_switch', 'brand': 'global', 'pin': '1234'})
 check(r and not r.get('ok') and r.get('need_pin'), 'PIN yokken geçiş: önce PIN')
