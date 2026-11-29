@@ -1162,7 +1162,7 @@ def get_branches(db, only_active=True):
     """Şubeler listesi (saatlerle + işgücü ayarı)."""
     q = ("SELECT id, name, group_chat_id, sort_order, active, open_hour, close_hour, unpaid_win, "
          "COALESCE(product_pct,5) AS product_pct, "
-         "COALESCE(trainee_enabled,0) AS trainee_enabled, std_shift_h FROM branches")
+         "COALESCE(trainee_enabled,0) AS trainee_enabled, std_shift_h, brand FROM branches")
     if only_active:
         q += " WHERE COALESCE(active,1)=1"
     q += " ORDER BY sort_order, id"
