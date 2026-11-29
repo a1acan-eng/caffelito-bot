@@ -23324,8 +23324,9 @@ async def web_image(request):
 
 
 async def web_global_logo(request):
-    """Global Coffee logosu (owner 2026-11-29) — uygulama içi görsel; günlük önbellek."""
-    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nero", "global-logo.webp")
+    """Franchise logoları (Global, Caffelito — owner 2026-11-29) — uygulama içi görsel; günlük önbellek."""
+    _fn = "caffelito-logo.webp" if "caffelito" in request.path else "global-logo.webp"
+    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nero", _fn)
     if not os.path.isfile(full):
         return web.Response(status=404)
     r = web.FileResponse(full)
@@ -24229,6 +24230,7 @@ async def start_web_server(app):
         web.get("/ava/{uid:\\d+}.jpg", web_ava),
         web.get("/app", web_app_current),
         web.get("/global-logo.webp", web_global_logo),
+        web.get("/caffelito-logo.webp", web_global_logo),
         web.get("/nero/{path:.+}", web_nero),
         web.get("/{fname:.+\\.jpg}", web_image),
         web.get("/{fname:.+\\.png}", web_image),
