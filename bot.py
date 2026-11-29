@@ -11922,6 +11922,11 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             "FROM users WHERE COALESCE(approved,0)=1 "
             "ORDER BY COALESCE(archived,0), COALESCE(display_name,name)").fetchall()
         baristas = []
+        try:
+            _catn = {r["id"]: (r["name"] or "", int(r["hourly_rate"] or 0))
+                     for r in db.execute("SELECT id, name, hourly_rate FROM salary_categories").fetchall()}
+        except Exception:
+            _catn = {}
         for b in rows:
             # SEÇİLİ AY (_selp): owner geçmiş ayın maaşını görebilsin/ödeyebilsin.
             # Borç devri: yalnız İÇİNDE BULUNULAN ay için (geçmiş aya bakarken
@@ -12006,6 +12011,9 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "active": bs["active"],
                 "bid": b["branch_id"] or 1,
                 "cat": b["salary_cat_id"],
+                # Kategori adı/ставка: franchise süzgeci kategoriyi listeden çıkarsa da kart doğru yazsın.
+                "catn": _catn.get(b["salary_cat_id"], ("", 0))[0],
+                "catr": _catn.get(b["salary_cat_id"], ("", 0))[1],
                 # CPS: bu kisinin SECILI AYDAKI «%100 prim tutari» ve o anki puani.
                 # Tutar girilmemisse 0 — havuz hesabina da girmez (cps_eligible).
                 "cpsb": cps_bonus_amount(db, b["user_id"], _selp),
