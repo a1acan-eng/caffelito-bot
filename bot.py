@@ -58,6 +58,20 @@ def md_safe(text):
     return s.replace("\\", "\\\\").replace("_", "\\_").replace("*", "\\*").replace("`", "\\`").replace("[", "\\[")
 
 # ─── DATABASE ───
+# Franchise maaş defteri: brand kolonu taşıyan para tabloları ve zaman kolonları.
+LEDGER_TABLES = ("payments", "fines", "tips", "adjustments", "product_sales", "advances", "reserve_tx")
+LEDGER_TS = {"payments": "paid_at", "fines": "created_at", "tips": "created_at", "adjustments": "created_at",
+             "product_sales": "created_at", "advances": "created_at", "reserve_tx": "created_at"}
+# Kaydı KİMİN yazdığı: damga yalnız işlemi yapanın kendi yazdığı satırlara vurulur
+# (aynı anda başka birinin işlemi yanlış franchise'la damgalanmasın).
+LEDGER_BY = {"payments": "paid_by", "fines": "added_by", "tips": "added_by", "adjustments": "added_by",
+             "product_sales": "paid_by", "advances": "created_by", "reserve_tx": "created_by"}
+# İşlemi yapan kişinin ekrandaki franchise'ı (handle_webapp_data / payload süresince).
+# None → süzme yok (eski davranış: kişinin TÜM kayıtları).
+import contextvars as _cv
+LEDGER_BRAND = _cv.ContextVar("LEDGER_BRAND", default=None)
+
+
 def get_db():
     # DB_PATH dizin varsa otomatik oluştur (Railway Volume mount'u için güvenli)
     try:
@@ -878,6 +892,22 @@ def get_db():
         db.execute("ALTER TABLE branches ADD COLUMN brand TEXT")
     except sqlite3.OperationalError:
         pass
+    # Franchise başına AYRI maaş defteri (owner 2026-11-29): para kayıtları hangi franchise'ta
+    # yazıldığını taşır. Boş (eski kayıt) → kişinin O ANKİ franchise'ı (brand_moves'tan).
+    for _lt in LEDGER_TABLES:
+        try:
+            db.execute(f"ALTER TABLE {_lt} ADD COLUMN brand TEXT")
+        except sqlite3.OperationalError:
+            pass
+    db.execute("""CREATE TABLE IF NOT EXISTS brand_moves (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, from_brand TEXT, to_brand TEXT, at TEXT)""")
+    # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
+    for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
+                      ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
+        try:
+            db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
+        except sqlite3.OperationalError:
+            pass
     # Şubelenen tablolara branch_id kolonu (eski DB'lerde yoksa ekle; hepsi ana şubeye = 1).
     # SQLite ALTER ADD COLUMN ... DEFAULT 1 mevcut satırları da 1 yapar.
     for _bt in ("users", "shifts", "cashreports", "orders", "std_acks"):
@@ -1252,12 +1282,163 @@ def view_brand(db, uid):
 
 
 def brand_user_ids(db, brand):
-    """O franchise'ın çalışanları (atandığı şube) + owner'lar (ikisini de yönetir)."""
+    """O franchise'ın çalışanları (atandığı şube) + owner'lar (ikisini de yönetir).
+
+    Franchise DEĞİŞTİREN kişi eski franchise'ta da görünür — bu ay ya da geçen ay orada
+    vardiyası varsa ya da son 62 günde oradan ayrıldıysa: eski alacağı orada ödenir
+    (owner 2026-11-29: «Caffelito'da kalsın»)."""
     B = brand_branch_ids(db, brand)
     out = set()
     for r in db.execute("SELECT user_id, role, COALESCE(branch_id, ?) AS b FROM users", (DEFAULT_BRANCH_ID,)).fetchall():
         if r["role"] == "owner" or int(r["b"] or 0) in B:
             out.add(int(r["user_id"]))
+    try:
+        cur = current_period()
+        y, m = int(cur[:4]), int(cur[5:7])
+        prev = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+        if B:
+            ph = ",".join("?" * len(B))
+            for r in db.execute(f"SELECT DISTINCT user_id FROM shifts WHERE period IN (?,?) AND branch_id IN ({ph})",
+                                (cur, prev, *sorted(B))).fetchall():
+                out.add(int(r["user_id"]))
+        # Buradan ayrılmış ama bu ay / geçen ay burada parası (alacak, ödeme, ceza…) olan kişi.
+        lim = (datetime.now(TZ).replace(tzinfo=None) - timedelta(days=62)).isoformat()
+        for r in db.execute("SELECT DISTINCT user_id FROM brand_moves WHERE from_brand=? AND at>=?",
+                            (brand, lim)).fetchall():
+            u = int(r["user_id"])
+            if u in out:
+                continue
+            for per in (cur, prev):
+                sm = calc_summary(db, u, per, brand=brand)
+                if sm["shifts_count"] or sm["net"] or sm["paid"] or sm["fines"] or sm["adjustments"]:
+                    out.add(u)
+                    break
+    except Exception as e:
+        logger.warning(f"brand_user_ids extra: {e}")
+    return out
+
+
+# ── FRANCHISE MAAŞ DEFTERİ (owner 2026-11-29) ─────────────────────────────────
+# Global'a geçen kişinin Caffelito'da kazandığı para Caffelito'da kalır; Global sıfırdan
+# başlar. Vardiya → şubesinin franchise'ı. Diğer para kayıtları → `brand` kolonu (işlemi
+# yapanın ekranı), boşsa kaydın ZAMANINDA kişinin bağlı olduğu franchise (brand_moves).
+def record_brand_move(db, uid, old, new, at=None):
+    if not old or not new or old == new:
+        return
+    db.execute("INSERT INTO brand_moves (user_id, from_brand, to_brand, at) VALUES (?,?,?,?)",
+               (int(uid), old, new, at or datetime.now(TZ).replace(tzinfo=None).isoformat()))
+
+
+def brand_moves_backfill(db):
+    """Tek sefer: franchise'ı zaten değişmiş (geçiş kaydı olmayan) kişilere kayıt yaz.
+    Zaman = günlükteki son ilgili işlem (şube ataması / şubenin franchise'ı), yoksa şimdi."""
+    if db.execute("SELECT 1 FROM meta WHERE k='brand_moves_bf'").fetchone():
+        return 0
+    n = 0
+    gl = {}
+    for r in db.execute("SELECT id, brand FROM branches").fetchall():
+        gl[int(r["id"])] = (r["brand"] or BRAND_DEFAULT) if (r["brand"] or BRAND_DEFAULT) in BRANDS else BRAND_DEFAULT
+    for u in db.execute("SELECT user_id, COALESCE(branch_id, ?) AS b FROM users", (DEFAULT_BRANCH_ID,)).fetchall():
+        uid, hb = int(u["user_id"]), gl.get(int(u["b"] or 0), BRAND_DEFAULT)
+        if hb == BRAND_DEFAULT or db.execute("SELECT 1 FROM brand_moves WHERE user_id=?", (uid,)).fetchone():
+            continue
+        at = None
+        try:
+            for lg in db.execute("SELECT action, target_id, details, created_at FROM logs "
+                                 "WHERE action IN ('assign_branch','branch_brand_set') ORDER BY id").fetchall():
+                try:
+                    d = json.loads(lg["details"] or "{}")
+                except Exception:
+                    d = {}
+                if lg["action"] == "assign_branch" and int(lg["target_id"] or 0) == uid and gl.get(int(d.get("branch_id") or 0)) == hb:
+                    at = lg["created_at"]
+                if lg["action"] == "branch_brand_set" and int(d.get("branch_id") or 0) == int(u["b"] or 0) and d.get("brand") == hb:
+                    at = lg["created_at"]
+        except Exception as e:
+            logger.warning(f"brand_moves_backfill logs: {e}")
+        record_brand_move(db, uid, BRAND_DEFAULT, hb, at)
+        n += 1
+    db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('brand_moves_bf','1')")
+    db.commit()
+    return n
+
+
+class _Ledger:
+    """Bir kişinin kayıtlarını franchise'a göre ayıran yardımcı (tek kişi, tek hesap)."""
+    def __init__(self, db, uid, brand):
+        self.brand = brand
+        self.bb = {}
+        for r in db.execute("SELECT id, brand FROM branches").fetchall():
+            b = r["brand"] or BRAND_DEFAULT
+            self.bb[int(r["id"])] = b if b in BRANDS else BRAND_DEFAULT
+        self.moves = [dict(r) for r in db.execute(
+            "SELECT from_brand, to_brand, at FROM brand_moves WHERE user_id=? ORDER BY at, id", (int(uid),)).fetchall()]
+        self.home = user_home_brand(db, uid)
+
+    def shift_ok(self, row):
+        try:
+            bid = int(row["branch_id"] or 0)
+        except Exception:
+            bid = 0
+        return self.bb.get(bid, BRAND_DEFAULT) == self.brand
+
+    def brand_at(self, ts):
+        if not self.moves:
+            return self.home
+        ts = str(ts or "")
+        b = self.moves[0]["from_brand"] or BRAND_DEFAULT
+        for mv in self.moves:
+            if ts and ts >= str(mv["at"] or ""):
+                b = mv["to_brand"] or b
+            else:
+                break
+        return b
+
+    def row_ok(self, row, ts_col):
+        try:
+            st = row["brand"]
+        except Exception:
+            st = None
+        if st in BRANDS:
+            return st == self.brand
+        try:
+            ts = row[ts_col]
+        except Exception:
+            ts = None
+        return self.brand_at(ts) == self.brand
+
+
+def ledger_brand_for(db, actor_id):
+    """İşlemi yapanın defteri: ekranda hangi franchise açıksa o."""
+    try:
+        return view_brand(db, actor_id)
+    except Exception:
+        return None
+
+
+def ledger_stamp(db, before, brand, actor_id):
+    """İşlem sırasında BU KİŞİNİN yazdığı yeni para kayıtlarına franchise damgası."""
+    if not brand or not before:
+        return
+    for t, mx in before.items():
+        try:
+            db.execute(f"UPDATE {t} SET brand=? WHERE id>? AND brand IS NULL AND {LEDGER_BY[t]}=?",
+                       (brand, int(mx or 0), int(actor_id)))
+        except Exception as e:
+            logger.warning(f"ledger_stamp {t}: {e}")
+    try:
+        db.commit()
+    except Exception:
+        pass
+
+
+def ledger_snapshot(db):
+    out = {}
+    for t in LEDGER_TABLES:
+        try:
+            out[t] = int(db.execute(f"SELECT COALESCE(MAX(id),0) FROM {t}").fetchone()[0] or 0)
+        except Exception:
+            pass
     return out
 
 
@@ -1306,7 +1487,8 @@ def brand_filter_payload(db, uid, payload):
         if k in ("roster", "att", "open_shifts", "adv_pend", "kasa_reports"):
             return flist(v)
         if k == "baristas":
-            return [x for x in v if x.get("r") == "owner" or inB(x.get("bid"))]
+            # Franchise değiştiren kişi eski franchise'ta da görünür (orada kalan alacağı ödensin).
+            return [x for x in v if x.get("r") == "owner" or inB(x.get("bid")) or inU(x.get("id"))]
         if k == "kasa_index":
             return [x for x in v if not isinstance(x, list) or inU(x[1])]
         if k == "shift_tpl" and isinstance(v, dict):
@@ -2014,6 +2196,7 @@ def _drop_shift_daily_pay(db, shift_id):
     kayıt silinir. Owner'ın elle yaptığı maaş ödemeleri (paid_by != user_id)
     ASLA silinmez. Eşleşme bulunamazsa hiçbir şey yapılmaz.
     Silinen ödemenin id'sini döner, yoksa None."""
+    shift_cash_drop(db, shift_id)   # «kasadan maaş» kaydı da vardiyayla gider
     try:
         sh = db.execute("SELECT user_id, bonus, end_time FROM shifts WHERE id=?", (shift_id,)).fetchone()
         if not sh or not sh["end_time"]:
@@ -7142,8 +7325,11 @@ def log_action(db, action, actor_id, actor_name, target_id=None, target_name=Non
     db.commit()
 
 
-def calc_summary(db, user_id, period=None):
+def calc_summary(db, user_id, period=None, brand=None):
     period = period or current_period()
+    # Franchise defteri: açıkça verilmezse işlemi yapanın ekranı (LEDGER_BRAND); "*" = hepsi.
+    brand = brand or LEDGER_BRAND.get()
+    L = _Ledger(db, user_id, brand) if brand in BRANDS else None
     # Aktif olmayan (bitmiş) vardiyaları topla
     shifts = db.execute(
         "SELECT * FROM shifts WHERE user_id=? AND period=? AND (end_time IS NOT NULL OR start_time IS NULL) ORDER BY created_at",
@@ -7170,6 +7356,16 @@ def calc_summary(db, user_id, period=None):
         "SELECT * FROM tips WHERE user_id=? AND period=? ORDER BY created_at",
         (user_id, period)).fetchall()
     active = get_active_shift(db, user_id)
+    if L is not None:
+        shifts = [x for x in shifts if L.shift_ok(x)]
+        fines = [x for x in fines if L.row_ok(x, "created_at")]
+        tips = [x for x in tips if L.row_ok(x, "created_at")]
+        _prow = db.execute("SELECT id, amount, paid_at, brand FROM payments WHERE user_id=? AND period=?",
+                           (user_id, period)).fetchall()
+        paid_row = {"s": sum(int(x["amount"] or 0) for x in _prow
+                             if x["id"] not in _dbp and L.row_ok(x, "paid_at"))}
+        if active is not None and not L.shift_ok(active):
+            active = None
 
     hours = sum(s["hours"] or 0 for s in shifts)
     bonus = sum(s["bonus"] or 0 for s in shifts)
@@ -7188,6 +7384,12 @@ def calc_summary(db, user_id, period=None):
             "FROM product_sales WHERE user_id=? AND period=?", (user_id, period)).fetchone()
         prod_bonus = _pbrow["b"] or 0
         prod_revenue = _pbrow["r"] or 0
+        if L is not None:
+            _psr = [x for x in db.execute("SELECT bonus, revenue, created_at, brand FROM product_sales "
+                                          "WHERE user_id=? AND period=?", (user_id, period)).fetchall()
+                    if L.row_ok(x, "created_at")]
+            prod_bonus = sum(int(x["bonus"] or 0) for x in _psr)
+            prod_revenue = sum(int(x["revenue"] or 0) for x in _psr)
     except Exception:
         prod_bonus, prod_revenue = 0, 0
     # Manuel düzeltmeler (Корректировка): owner'ın eklediği +/- mutabakat kalemleri.
@@ -7200,6 +7402,9 @@ def calc_summary(db, user_id, period=None):
         _adj_rows = db.execute(
             "SELECT * FROM adjustments WHERE user_id=? AND period=? ORDER BY created_at",
             (user_id, period)).fetchall()
+        if L is not None:
+            _adj_rows = [x for x in _adj_rows if L.row_ok(x, "created_at")]
+            adj_total = sum(int(x["amount"] or 0) for x in _adj_rows)
     except Exception:
         adj_total, _adj_rows = 0, []
     # BARDAK BONUSU BRÜTE GİRMEZ: her gün kapanışta kasadan nakit ödeniyor,
@@ -7236,6 +7441,12 @@ def calc_summary(db, user_id, period=None):
     # Avans taksitleri: dönemi başlamış olanlar maaştan düşer (bkz. adv_deduction).
     try:
         adv_ded, _adv_rows = adv_deduction(db, user_id, period)
+        if L is not None and _adv_rows:
+            _am = {int(x["id"]): x for x in db.execute(
+                "SELECT id, created_at, brand FROM advances WHERE user_id=?", (user_id,)).fetchall()}
+            _adv_rows = [x for x in _adv_rows
+                         if (_am.get(int(x["advance_id"] or 0)) is None or L.row_ok(_am[int(x["advance_id"])], "created_at"))]
+            adv_ded = sum(int(x["amount"] or 0) for x in _adv_rows)
     except Exception as e:
         logger.warning(f"adv_deduction {user_id} {period}: {e}")
         adv_ded, _adv_rows = 0, []
@@ -7243,6 +7454,15 @@ def calc_summary(db, user_id, period=None):
     res_ded = reserve_deduction(db, user_id, period)
     # Rezervden çekilen (owner 2026-10-30) maaşa ayrı kalem olarak eklenir.
     res_out = reserve_withdrawn(db, user_id, period)
+    if L is not None and (res_ded or res_out):
+        try:
+            _rt = [x for x in db.execute(
+                "SELECT kind, amount, created_at, brand FROM reserve_tx WHERE user_id=? AND period=? "
+                "AND COALESCE(voided,0)=0", (user_id, period)).fetchall() if L.row_ok(x, "created_at")]
+            res_ded = sum(int(x["amount"] or 0) for x in _rt if x["kind"] == "contrib")
+            res_out = sum(-int(x["amount"] or 0) for x in _rt if x["kind"] == "withdraw")
+        except Exception as e:
+            logger.warning(f"reserve ledger {user_id}: {e}")
     net = gross - fine_total - paid_total + adj_total - adv_ded - res_ded + res_out
 
     return {
@@ -9538,7 +9758,72 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
         reserve_sync(db, user_id)
     except Exception as _e_rs:
         logger.warning(f"reserve_sync end_shift {user_id}: {_e_rs}")
+    shift_cash_pay(db, active["id"])
     return db.execute("SELECT * FROM shifts WHERE id=?", (active["id"],)).fetchone()
+
+
+# ── HER KAPANIŞTA MAAŞ (owner 2026-11-29) ─────────────────────────────────────
+# Kişide «pay_daily» açıksa vardiya kapanınca o vardiyanın maaşı (saatlik + переработка)
+# KASADAN alınır: «ödendi» kaydı yazılır (paid_by=0 «Nero · касса», shift_id bağlı),
+# şubenin bir sonraki kasa raporu bu tutarı kasadan düşer (cashreports.salary_out).
+# Vardiya saati sonradan düzelirse tutar da güncellenir; vardiya silinirse kayıt silinir.
+SHIFT_PAY_KIND = "shift_cash"
+
+
+def user_pay_daily(db, uid):
+    try:
+        r = db.execute("SELECT COALESCE(pay_daily,0) AS p FROM users WHERE user_id=?", (int(uid),)).fetchone()
+        return bool(r and int(r["p"] or 0))
+    except Exception:
+        return False
+
+
+def shift_cash_pay(db, sid):
+    """Kapanan vardiyanın maaşını «kasadan ödendi» yazar / günceller. Yazılan tutarı döner."""
+    try:
+        sh = db.execute("SELECT * FROM shifts WHERE id=?", (int(sid),)).fetchone()
+        if not sh or not sh["end_time"]:
+            return 0
+        row = db.execute("SELECT id, amount FROM payments WHERE shift_id=? AND kind=?",
+                         (int(sid), SHIFT_PAY_KIND)).fetchone()
+        amt = int(sh["hourly_pay"] or 0) + int((sh["overtime"] if "overtime" in sh.keys() else 0) or 0)
+        if row:
+            if int(row["amount"] or 0) != amt:
+                db.execute("UPDATE payments SET amount=?, period=? WHERE id=?", (max(0, amt), sh["period"], row["id"]))
+                db.commit()
+            return amt
+        if not user_pay_daily(db, sh["user_id"]) or amt <= 0:
+            return 0
+        db.execute(
+            "INSERT INTO payments (user_id, amount, period, paid_by, paid_by_name, paid_at, kind, note, shift_id, brand) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (int(sh["user_id"]), amt, sh["period"], 0, "Nero · касса",
+             datetime.now(TZ).replace(tzinfo=None).isoformat(), SHIFT_PAY_KIND,
+             "Зарплата за смену · из кассы", int(sid), branch_brand(db, sh["branch_id"])))
+        db.commit()
+        return amt
+    except Exception as e:
+        logger.warning(f"shift_cash_pay {sid}: {e}")
+        return 0
+
+
+def shift_cash_drop(db, sid):
+    try:
+        db.execute("DELETE FROM payments WHERE shift_id=? AND kind=?", (int(sid), SHIFT_PAY_KIND))
+    except Exception as e:
+        logger.warning(f"shift_cash_drop {sid}: {e}")
+
+
+def shift_cash_for_report(db, branch_id):
+    """Şubenin henüz kasa raporuna girmemiş «kasadan maaş» kayıtları: [(payment_id, uid, tutar)]."""
+    try:
+        return [(int(r["id"]), int(r["user_id"]), int(r["amount"] or 0)) for r in db.execute(
+            "SELECT p.id, p.user_id, p.amount FROM payments p JOIN shifts s ON s.id=p.shift_id "
+            "WHERE p.kind=? AND p.cr_id IS NULL AND COALESCE(s.branch_id, 1)=? ORDER BY p.id",
+            (SHIFT_PAY_KIND, int(branch_id or 0))).fetchall()]
+    except Exception as e:
+        logger.warning(f"shift_cash_for_report: {e}")
+        return []
 
 
 PDF_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
@@ -10714,6 +10999,25 @@ def build_reports(db, role, user_id):
 
 
 def build_hash_payload(db, user_id, name, sel_period=None):
+    """Franchise defteri: payload, açanın ekranındaki franchise'ın parasıyla hesaplanır."""
+    _tok = None
+    try:
+        _tok = LEDGER_BRAND.set(view_brand(db, user_id))
+    except Exception as e:
+        logger.warning(f"payload ledger: {e}")
+    try:
+        return _build_hash_payload_inner(db, user_id, name, sel_period)
+    finally:
+        if _tok is not None:
+            LEDGER_BRAND.reset(_tok)
+
+
+def order_catalog_key(brand):
+    """Sipariş listesinin meta anahtarı: Caffelito 'order_catalog', diğerleri kendi anahtarı."""
+    return "order_catalog" if (brand or BRAND_DEFAULT) == BRAND_DEFAULT else f"order_catalog_{brand}"
+
+
+def _build_hash_payload_inner(db, user_id, name, sel_period=None):
     """URL-hash payload string'ini (uid=...&role=...&summary=...) üretir.
     Hem klavye-butonu URL'i (build_webapp_url) hem de /api/state HTTP ucu (Yol B)
     bu aynı payload'ı kullanır — böylece ana ekrandan açınca da aynı veri gelir.
@@ -10850,7 +11154,8 @@ def build_hash_payload(db, user_id, name, sel_period=None):
         # aynısını göstersin diye (было +завоз → осталось = продано).
         _crcols = ("SELECT id,user_id,user_name,date,created_at,cups_total,itogo,click,payme,karta,terminal,"
                    "cashless,schitano,vyshlo,kassa,bylo,restock,ostalos,sold,expenses,daily_pay,hours,"
-                   "start_time,end_time,note,branch_id,edits,edited_at,edited_by_name FROM cashreports ")
+                   "start_time,end_time,note,branch_id,edits,edited_at,edited_by_name,"
+                   "COALESCE(salary_out,0) AS salary_out FROM cashreports ")
         if _see_all:
             crs = db.execute(_crcols + "ORDER BY id DESC LIMIT 15").fetchall()
         else:
@@ -10859,6 +11164,7 @@ def build_hash_payload(db, user_id, name, sel_period=None):
         if _obs:
             for _kr in kasa_reports:
                 _kr["daily_pay"] = 0          # kisisel ucret gozlemciye gitmez
+                _kr["salary_out"] = 0
         # `edits` DB'de sınırsız büyür (her düzeltme eski+yeni tam kırılımı taşır).
         # Payload'a yalnızca SON 20 düzeltme gider — geçmişin tamamı DB'de kalır.
         for _kr in kasa_reports:
@@ -11066,7 +11372,9 @@ def build_hash_payload(db, user_id, name, sel_period=None):
     except Exception as e:
         logger.warning(f"order catalog season mig: {e}")
     try:
-        _ocrow = db.execute("SELECT val FROM meta WHERE k='order_catalog'").fetchone()
+        # Franchise başına AYRI sipariş listesi (owner 2026-11-29): Global'ın kendi listesi
+        # (başta boş) — Caffelito'nun ürünleri oraya kopyalanmaz.
+        _ocrow = db.execute("SELECT val FROM meta WHERE k=?", (order_catalog_key(view_brand(db, user_id)),)).fetchone()
         _order_catalog = (_ocrow["val"] if (_ocrow and _ocrow["val"]) else "[]")
     except Exception:
         _order_catalog = "[]"
@@ -11472,7 +11780,8 @@ def build_hash_payload(db, user_id, name, sel_period=None):
                     "FROM shifts s LEFT JOIN users u ON u.user_id=s.user_id "
                     "WHERE s.start_time IS NOT NULL ORDER BY s.start_time DESC", (), 150)
         _or = _repq("SELECT id, user_name AS nm, items, created_at, branch_id AS bid FROM orders ORDER BY id DESC", (), 60)
-        _ti = _repq("SELECT t.id, t.amount, t.note, t.created_at, t.period AS per, COALESCE(u.display_name,u.name) AS nm "
+        _ti = _repq("SELECT t.id, t.amount, t.note, t.created_at, t.period AS per, t.user_id AS tuid, t.brand AS brand, "
+                    "COALESCE(u.display_name,u.name) AS nm "
                     "FROM tips t LEFT JOIN users u ON u.user_id=t.user_id ORDER BY t.id DESC", (), 60)
         # KENDİNE ÖDEME DIŞLANMIYOR ARTIK. Eski `p.paid_by != p.user_id` filtresi
         # kaba bir aletti: amacı kural değişmeden önce yazılmış GÜNLÜK BARDAK
@@ -11483,7 +11792,7 @@ def build_hash_payload(db, user_id, name, sel_period=None):
         # Artık kendine ödemeler de geliyor; yalnızca bonus imzasına UYAN kayıtlar
         # (daily_bonus_pay_ids — aynı kişi, tutar vardiyanın bonusuyla birebir,
         # ödeme anı vardiya kapanışının ±2 saatinde) ayıklanıyor.
-        _pa = _repq("SELECT p.id, p.amount, p.kind, p.note, p.paid_at, p.period AS per, p.user_id AS puid, "
+        _pa = _repq("SELECT p.id, p.amount, p.kind, p.note, p.paid_at, p.period AS per, p.user_id AS puid, p.brand AS brand, "
                     "COALESCE(u.display_name,u.name) AS nm "
                     "FROM payments p LEFT JOIN users u ON u.user_id=p.user_id "
                     "ORDER BY p.id DESC", (), 120)
@@ -11508,11 +11817,26 @@ def build_hash_payload(db, user_id, name, sel_period=None):
         # arkasindaki «собрано штрафов»). Hicbir hesap degismiyor — yalnizca alan.
         _fi = _repq("SELECT f.id, f.amount, f.reason, f.created_at, f.period AS per, "
                     "f.type AS ftype, f.added_by AS by_id, f.user_id AS uid, "
-                    "COALESCE(f.settled,0) AS settled, f.settled_at, COALESCE(f.settle_via,'') AS via, "
+                    "COALESCE(f.settled,0) AS settled, f.settled_at, COALESCE(f.settle_via,'') AS via, f.brand AS brand, "
                     "COALESCE(u.display_name,u.name) AS nm "
                     "FROM fines f LEFT JOIN users u ON u.user_id=f.user_id ORDER BY f.id DESC", (), 60)
         _lo = _repq("SELECT l.id, l.amount, l.reason, l.status, l.created_at, COALESCE(u.display_name,u.name) AS nm "
                     "FROM loans l LEFT JOIN users u ON u.user_id=l.barista_id ORDER BY l.id DESC", (), 60)
+        # Franchise defteri: başka franchise'ın para kayıtları bu ekrana gelmez.
+        _LBR = LEDGER_BRAND.get()
+        if _LBR in BRANDS:
+            _lgc = {}
+            def _lgr(u):
+                u = int(u or 0)
+                if u not in _lgc:
+                    _lgc[u] = _Ledger(db, u, _LBR)
+                return _lgc[u]
+            try:
+                _ti = [r for r in _ti if _lgr(r["tuid"]).row_ok(r, "created_at")]
+                _pa = [r for r in _pa if _lgr(r["puid"]).row_ok(r, "paid_at")]
+                _fi = [r for r in _fi if _lgr(r["uid"]).row_ok(r, "created_at")]
+            except Exception as e:
+                logger.warning(f"rep ledger: {e}")
     else:
         _sh = _repq("SELECT s.id AS sid, s.start_time, s.end_time, s.hours, s.total, "
                     "COALESCE(s.hourly_pay,0) AS hourly_pay, COALESCE(s.bonus,0) AS bonus, "
@@ -11564,7 +11888,7 @@ def build_hash_payload(db, user_id, name, sel_period=None):
             "SELECT user_id, name, username, role, display_name, password, authorized, "
             "COALESCE(archived,0) AS archived, archived_at, COALESCE(branch_id,1) AS branch_id, "
             "salary_cat_id, COALESCE(op_fine_off,0) AS op_fine_off, COALESCE(close_free,0) AS close_free, "
-            "night_mode "
+            "night_mode, COALESCE(pay_daily,0) AS pay_daily "
             "FROM users WHERE COALESCE(approved,0)=1 "
             "ORDER BY COALESCE(archived,0), COALESCE(display_name,name)").fetchall()
         baristas = []
@@ -11578,30 +11902,33 @@ def build_hash_payload(db, user_id, name, sel_period=None):
                 except Exception as _e:
                     logger.warning(f"carry_debt(payload) {b['user_id']}: {_e}")
             bs = calc_summary(db, b["user_id"], _selp)
+            _LB = LEDGER_BRAND.get()
+            _LG = _Ledger(db, b["user_id"], _LB) if _LB in BRANDS else None
             # Bu baristanın SEÇİLİ AYdaki bitmiş vardiyaları (owner "kim, ne zaman çalıştı" görsün)
             _rsh = db.execute(
-                "SELECT id, start_time, end_time, hours, hourly_pay, bonus, "
+                "SELECT id, start_time, end_time, hours, hourly_pay, bonus, branch_id, "
                 "COALESCE(overtime,0) AS ot FROM shifts "
                 "WHERE user_id=? AND period=? AND end_time IS NOT NULL "
                 "ORDER BY COALESCE(start_time, created_at) DESC LIMIT 40",
                 (b["user_id"], _selp)).fetchall()
             _recent = [{"sid": r["id"], "start_time": r["start_time"], "end_time": r["end_time"],
                         "hours": r["hours"] or 0, "hp": r["hourly_pay"] or 0,
-                        "b": r["bonus"] or 0, "ot": r["ot"] or 0} for r in _rsh]
+                        "b": r["bonus"] or 0, "ot": r["ot"] or 0} for r in _rsh
+                       if _LG is None or _LG.shift_ok(r)]
             # Bu ayki ödeme kayıtları — owner yanlış/fazla ödemeyi buradan görüp siler (balans düzelir).
             # Günlük bardak bonusu kayıtları LİSTEYE GİRMEZ: maaş ödemesi değil, kasadan
             # verilen nakit. Karışınca «bir tanesi eksik» gibi görünüyordu (bkz. daily_bonus_pay_ids).
             _dbp_b = daily_bonus_pay_ids(db, b["user_id"], _selp)
             _pays = db.execute(
-                "SELECT id, amount, paid_at FROM payments WHERE user_id=? AND period=? ORDER BY id DESC",
+                "SELECT id, amount, paid_at, brand FROM payments WHERE user_id=? AND period=? ORDER BY id DESC",
                 (b["user_id"], _selp)).fetchall()
             _pay_list = [{"id": r["id"], "amount": r["amount"] or 0, "at": r["paid_at"]}
-                         for r in _pays if r["id"] not in _dbp_b]
+                         for r in _pays if r["id"] not in _dbp_b and (_LG is None or _LG.row_ok(r, "paid_at"))]
             # Bu ayki manuel düzeltmeler (Корректировка) — kişi kartında gösterilir/silinir
             try:
-                _adjs = db.execute(
-                    "SELECT id, amount, note, created_at FROM adjustments WHERE user_id=? AND period=? ORDER BY id DESC",
-                    (b["user_id"], _selp)).fetchall()
+                _adjs = [r for r in db.execute(
+                    "SELECT id, amount, note, created_at, brand FROM adjustments WHERE user_id=? AND period=? ORDER BY id DESC",
+                    (b["user_id"], _selp)).fetchall() if _LG is None or _LG.row_ok(r, "created_at")]
                 _adj_list = [{"id": r["id"], "amount": r["amount"] or 0, "note": r["note"] or "", "at": r["created_at"]} for r in _adjs]
             except Exception:
                 _adj_list = []
@@ -11640,6 +11967,7 @@ def build_hash_payload(db, user_id, name, sel_period=None):
                 "res": _res_card(db, b["user_id"]),
                 "opoff": 1 if (b["op_fine_off"] if "op_fine_off" in b.keys() else 0) else 0,
                 "cfree": 1 if (b["close_free"] if "close_free" in b.keys() else 0) else 0,
+                "pday": 1 if (b["pay_daily"] if "pay_daily" in b.keys() else 0) else 0,
                 "nmode": (None if ("night_mode" not in b.keys() or b["night_mode"] is None) else int(b["night_mode"])),
                 "intern": (lambda _i: (dict(_i, opts=intern_cat_options(db, b["user_id"])) if _i else None))(intern_info(db, b["user_id"])),
                 # Kasadan alınan borç (Долги гостей, Nero ID ile bağlı) kartta da görünsün (owner 2026-11-02).
@@ -13522,6 +13850,30 @@ async def deliver_order(bot, group_id, header, esc_lines, footer):
 
 
 async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Franchise defteri sarmalayıcısı (owner 2026-11-29): işlem, yapanın ekranındaki
+    franchise'ın defteriyle hesaplanır; bu sırada yazılan para kayıtları o franchise'la
+    damgalanır. Asıl iş _handle_webapp_data_inner'da."""
+    _tok, _snap, _lb = None, None, None
+    try:
+        _db0 = get_db()
+        _lb = ledger_brand_for(_db0, update.effective_user.id)
+        _snap = ledger_snapshot(_db0)
+        _tok = LEDGER_BRAND.set(_lb)
+    except Exception as e:
+        logger.warning(f"ledger wrap: {e}")
+    try:
+        return await _handle_webapp_data_inner(update, context)
+    finally:
+        if _tok is not None:
+            LEDGER_BRAND.reset(_tok)
+        try:
+            if _snap is not None and _lb:
+                ledger_stamp(get_db(), _snap, _lb, update.effective_user.id)
+        except Exception as e:
+            logger.warning(f"ledger stamp: {e}")
+
+
+async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Mini App'ten gelen veriyi işle ve gruba ilet"""
     logger.info("=== WEBAPP DATA RECEIVED ===")
     db = get_db()
@@ -14273,6 +14625,14 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             else:
                 text += (f"🥤 Напитков: *{cups}* шт · 💰 {fmt_sum(drinks_bonus)} сум"
                          + (f" _(поровну на {_sh_parn})_" if _sh_parn > 1 else "") + "\n")
+            # Her kapanışta maaşını alan kişi (owner 2026-11-29): tutar kasadan.
+            try:
+                _scp = db.execute("SELECT amount FROM payments WHERE shift_id=? AND kind=?",
+                                  (int(sh["id"]), SHIFT_PAY_KIND)).fetchone()
+                if _scp and int(_scp["amount"] or 0) > 0:
+                    text += f"💵 Зарплата за смену: *{fmt_sum(int(_scp['amount']))}* сум — возьмите из кассы\n"
+            except Exception:
+                pass
             # Paralel: bu kapanış bonusu önce çıkanlarla böldü → kasadan TAMAMI alınır,
             # paylar elden verilir; önce çıkanlara bildirim.
             _par_split = []
@@ -16189,7 +16549,12 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     _bid = 0
                 if _b not in BRANDS or not db.execute("SELECT 1 FROM branches WHERE id=?", (_bid,)).fetchone():
                     context.result = {"ok": False, "error": "Неверные данные."}; return
+                _ob = branch_brand(db, _bid)
                 db.execute("UPDATE branches SET brand=? WHERE id=?", (_b, _bid))
+                if _ob != _b:
+                    for _u in db.execute("SELECT user_id FROM users WHERE COALESCE(branch_id, ?)=?",
+                                         (DEFAULT_BRANCH_ID, _bid)).fetchall():
+                        record_brand_move(db, _u["user_id"], _ob, _b)
                 if _b == "global":
                     # Global 7/24 çalışır (owner 2026-11-29): gece «kapalı saat» kesintisi yok.
                     db.execute("UPDATE branches SET unpaid_win=0 WHERE id=?", (_bid,))
@@ -16283,6 +16648,25 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                        {"id": bid, "fields": {k: data.get(k) for k in ("name", "active") if data.get(k) is not None}})
             await update.message.reply_text("✅ Филиал обновлён.")
 
+        elif action == "pay_daily_set":
+            # Kişi başına: her kapanışta maaşını kasadan alır (owner 2026-11-29).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                tid = int(data.get("target") or 0)
+            except Exception:
+                tid = 0
+            if not tid or not db.execute("SELECT 1 FROM users WHERE user_id=?", (tid,)).fetchone():
+                context.result = {"ok": False, "error": "Сотрудник не найден."}
+                return
+            _on = 1 if int(data.get("on") or 0) else 0
+            db.execute("UPDATE users SET pay_daily=? WHERE user_id=?", (_on, tid))
+            db.commit()
+            log_action(db, "pay_daily_set", user.id, user.first_name, tid, display_name_for(db, tid), {"on": _on})
+            context.result = {"ok": True, "on": _on}
+
         elif action == "assign_branch":
             # Bir baristanın ev şubesini değiştir (owner)
             db = get_db()
@@ -16297,7 +16681,10 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if not tid or not get_branch(db, bid):
                 await update.message.reply_text("❌ Неверные данные.")
                 return
+            _ob = user_home_brand(db, tid)
             db.execute("UPDATE users SET branch_id=? WHERE user_id=?", (bid, tid))
+            # Franchise değiştiyse geçiş anı yazılır: o andan önceki para eski franchise'ta kalır.
+            record_brand_move(db, tid, _ob, branch_brand(db, bid))
             db.commit()
             log_action(db, "assign_branch", user.id, user.first_name, tid,
                        display_name_for(db, tid), {"branch_id": bid})
@@ -16979,6 +17366,7 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                      _np["h"] if _snc else sh["night_h"], _np["k"] if _snc else sh["night_k"],
                      _np["pay"] if _snc else 0, _pay_end.isoformat() if _pay_end else None, _pay_by,
                      _pay_from.isoformat() if _pay_from else None, sid))
+                shift_cash_pay(db, sid)   # «kasadan maaş» yeni saate göre
             else:
                 # Açık vardiya → sadece giriş saatini güncelle (hâlâ açık kalır).
                 db.execute("UPDATE shifts SET start_time=?, period=? WHERE id=?",
@@ -17187,6 +17575,8 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if sh:
                 db.execute("UPDATE shifts SET end_time=NULL, hours=0, bonus=0, hourly_pay=0, total=0, "
                            "overtime=0, overtime_h=0 WHERE id=?", (sh["id"],))
+                shift_cash_drop(db, sh["id"])   # yeniden kapanınca taze yazılır
+                db.execute("UPDATE payments SET cr_id=NULL WHERE cr_id=?", (cr["id"],))
             # Otomatik günlük-bonus ödemesini geri al (kasa raporuyla AYNI paid_at ile eşleşir)
             if (cr["daily_pay"] or 0) > 0:
                 db.execute("DELETE FROM payments WHERE user_id=? AND paid_at=? AND amount=?",
@@ -18283,17 +18673,31 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 _cr_branch = acting_branch_id(db, user.id)
             # Сменный отчёт + stok uyarısı da O şubenin grubuna gitsin.
             group_id = resolve_group_id(db, user.id, context, branch_id=_cr_branch) or group_id
+            # Her kapanışta maaşını alanlar (pay_daily): kasadan çıkan maaş kasadan düşer.
+            _sal_rows = shift_cash_for_report(db, _cr_branch)
+            _sal_out = sum(a for _i, _u, a in _sal_rows)
+            kassa -= _sal_out
             db.execute(
-                "INSERT INTO cashreports (user_id,user_name,date,period,created_at,bylo,restock,ostalos,sold,cups_total,itogo,click,payme,karta,terminal,cashless,schitano,vyshlo,na_sdachi,kassa,expenses,expenses_total,note,daily_pay,hours,start_time,end_time,coffee_kg,branch_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO cashreports (user_id,user_name,date,period,created_at,bylo,restock,ostalos,sold,cups_total,itogo,click,payme,karta,terminal,cashless,schitano,vyshlo,na_sdachi,kassa,expenses,expenses_total,note,daily_pay,hours,start_time,end_time,coffee_kg,branch_id,salary_out) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (user.id, user.first_name, now.strftime("%Y-%m-%d"), now.strftime("%Y-%m"), now.isoformat(),
                  json.dumps({str(c.get("n","")): int(c.get("b",0) or 0) for c in cups}, ensure_ascii=False),
                  json.dumps({str(c.get("n","")): int(c.get("r",0) or 0) for c in cups}, ensure_ascii=False),
                  json.dumps(ostalos, ensure_ascii=False),
                  json.dumps({str(c.get("n","")): int(c.get("s",0) or 0) for c in cups}, ensure_ascii=False),
                  cups_total, itg, clk, pay, kar, term, cashless, schitano, vsh, sdachi, kassa,
-                 json.dumps(exps, ensure_ascii=False), exp_total, note, daily_pay, shift_hours, shift_start, shift_end, coffee_kg, _cr_branch))
+                 json.dumps(exps, ensure_ascii=False), exp_total, note, daily_pay, shift_hours, shift_start, shift_end, coffee_kg, _cr_branch,
+                 _sal_out))
             db.commit()
+            if _sal_rows:
+                try:
+                    _crid_s = db.execute("SELECT id FROM cashreports WHERE user_id=? ORDER BY id DESC LIMIT 1",
+                                         (user.id,)).fetchone()["id"]
+                    db.execute(f"UPDATE payments SET cr_id=? WHERE id IN ({','.join('?' * len(_sal_rows))})",
+                               (_crid_s, *[i for i, _u, _a in _sal_rows]))
+                    db.commit()
+                except Exception as _e_sal:
+                    logger.warning(f"salary_out link: {_e_sal}")
             # Bardak transferleri ↔ «Завоз» (owner 2026-10-06): formda görünen bekleyen
             # transferler bu rapora bağlanır (tekrar düşmez); formda elle «−» yazılıp
             # «куда» seçilen bardaklar Между филиалами'na yeni kayıt olur.
@@ -18414,6 +18818,10 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     if daily_pay:
                         t += "━━━━━━━━━━━━━━━━━━━━\n"
                         t += f"<b>💵 Дневной бонус: {fmt_sum(daily_pay)} сум</b>"
+                    if _sal_rows:
+                        t += "\n━━━━━━━━━━━━━━━━━━━━\n<b>💵 Зарплата из кассы</b>\n"
+                        for _i, _u, _a in _sal_rows:
+                            t += f"  <b>{esc_html(display_name_for(db, _u, fallback='?'))}: {fmt_sum(_a)} сум</b>\n"
                     if note:
                         t += f"\n📝 {esc_html(note)}"
                     # 🔴 TAMPON KALDIRILDI. Eskiden rapor `pending_report`e konuyor,
@@ -22053,11 +22461,12 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
                                "n": str(_c.get("n") or "")[:80],
                                "ic": str(_c.get("ic") or "inventory_2")[:40],
                                "items": _items})
-            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('order_catalog', ?)",
-                       (json.dumps(_clean, ensure_ascii=False),))
+            _ock = order_catalog_key(view_brand(db, user.id))
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?, ?)",
+                       (_ock, json.dumps(_clean, ensure_ascii=False)))
             db.commit()
             log_action(db, "order_catalog_save", user.id, user.first_name, None, None,
-                       {"categories": len(_clean),
+                       {"key": _ock, "categories": len(_clean),
                         "items": sum(len(c["items"]) for c in _clean)})
             # Client kendi toast'ını gösterir; sessiz desen (klavye auto /start ile tazelenir).
 
@@ -23088,6 +23497,12 @@ async def setup_commands(app):
                     pass
     except Exception as e:
         logger.warning(f"overlap30 startup: {e}")
+    try:
+        _nbm = brand_moves_backfill(get_db())
+        if _nbm:
+            logger.info(f"brand_moves_backfill: {_nbm}")
+    except Exception as e:
+        logger.warning(f"brand_moves_backfill startup: {e}")
     try:
         await insp_group_msg_fix(app.bot, get_db())
     except Exception as e:

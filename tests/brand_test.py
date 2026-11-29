@@ -35,7 +35,6 @@ for u, b in ((6, 1), (12, 3)):
     st = now - timedelta(days=1)
     db.execute("INSERT INTO shifts (user_id,hours,total,date,period,created_at,start_time,end_time,branch_id,shift_role,rate) VALUES (?,8,96000,?,?,?,?,?,?,'barista',12000)",
                (u, st.strftime('%Y-%m-%d'), st.strftime('%Y-%m'), st.isoformat(), st.isoformat(), (st + timedelta(hours=8)).isoformat(), b))
-db.execute("INSERT INTO fines (user_id,amount,reason,period,added_by,created_at) VALUES (12,50000,'G',?,1,?)", (now.strftime('%Y-%m'), now.isoformat()))
 db.commit()
 # önce: franchise ayarlanmamış → hepsi caffelito
 P = pay(1)
@@ -43,6 +42,10 @@ check(P['brand'] == 'caffelito' and len(P['branches']) == 3, 'varsayılan: her �
 r = act(5, {'action': 'branch_brand_set', 'branch_id': 3, 'brand': 'global'})
 check(r and not r.get('ok'), 'barista franchise değiştiremez')
 check(act(1, {'action': 'branch_brand_set', 'branch_id': 3, 'brand': 'global'}).get('ok'), 'Global Coffee → global')
+# Global'a geçtikten SONRA yazılan ceza Global'ındır (öncekiler Caffelito'da kalır).
+db.execute("INSERT INTO fines (user_id,amount,reason,period,added_by,created_at) VALUES (12,50000,'G',?,1,?)",
+           (now.strftime('%Y-%m'), (now + timedelta(minutes=1)).isoformat()))
+db.commit()
 P = pay(1)
 check([b['name'] for b in P['branches']] == ['C5', 'Magic'], f"owner Caffelito'da: Global şubesi yok ({[b['name'] for b in P['branches']]})")
 check({b['id'] for b in P['baristas']} == {1, 5, 6}, f"çalışanlar: Global'dakiler yok ({[b['n'] for b in P['baristas']]})")
@@ -52,7 +55,12 @@ check({b['id']: b['brand'] for b in P['branches_x']} == {1: 'caffelito', 2: 'caf
       f"branches_x franchise işaretini taşır ({[(b['id'], b['brand']) for b in P['branches_x']]})")
 # Barista Caffelito ekranından Global şubesine geçirilir → Caffelito listesinden çıkar
 act(1, {'action': 'assign_branch', 'target': 6, 'branch_id': 3})
-check(bot.user_home_brand(db, 6) == 'global' and 6 not in {b['id'] for b in pay(1)['baristas']}, 'Karina Global\'a geçti, Caffelito listesinden çıktı')
+_kb = {b['id']: b for b in pay(1)['baristas']}
+check(bot.user_home_brand(db, 6) == 'global' and 6 in _kb and _kb[6]['h'] == 8,
+      'Karina Global\'a geçti; Caffelito\'daki 8 saatlik alacağı Caffelito listesinde kaldı')
+check(bot.calc_summary(db, 6, None, brand='global')['hours'] == 0 and bot.calc_summary(db, 6, None, brand='caffelito')['hours'] == 8,
+      'Global defteri sıfırdan başlar, Caffelito defteri eski vardiyayı tutar')
+check(bot.calc_summary(db, 6, None, brand='*')['hours'] == 8, 'süzgeçsiz toplam değişmedi')
 act(1, {'action': 'assign_branch', 'target': 6, 'branch_id': 1})
 check(6 in {b['id'] for b in pay(1)['baristas']}, 'geri alındı')
 # Global'a geçiş: PIN yok → reddedilir
@@ -90,5 +98,17 @@ r = bot.end_shift(db, 11, {'ml300': 40, 'ml400': 20})
 check(r and int(r['bonus']) == 0 and abs(float(r['hours']) - 10) < 0.05, f"Global kapanış: bonus 0, 10 saat tam ({r and r['bonus']}, {r and r['hours']})")
 row = db.execute("SELECT drinks FROM shifts WHERE user_id=11 ORDER BY id DESC").fetchone()
 check('ml300' in (row[0] or ''), 'bardaklar yine kaydedildi')
+# Sipariş listesi franchise başına ayrı (owner 2026-11-29): Global'a Caffelito'nun ürünleri gitmez.
+db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('order_catalog', ?)", (json.dumps([{"id": "c1", "n": "Кофе", "items": [{"id": "i1", "n": "Зерно"}]}]),))
+db.commit()
+check(act(1, {'action': 'brand_switch', 'brand': 'caffelito'}).get('ok') and pay(1)['order_catalog'][0]['n'] == 'Кофе',
+      'Caffelito ekranı kendi listesini görür')
+check(act(1, {'action': 'brand_switch', 'brand': 'global', 'pin': '4321'}).get('ok'), 'Global\'a geçildi')
+check(pay(1)['order_catalog'] == [], 'Global sipariş listesi boş (Caffelito kopyalanmadı)')
+act(1, {'action': 'order_catalog_save', 'catalog': [{"id": "g1", "n": "Global", "items": [{"id": "x", "n": "Сироп"}]}]})
+_cf = json.loads(db.execute("SELECT val FROM meta WHERE k='order_catalog'").fetchone()['val'])
+_gl = json.loads(db.execute("SELECT val FROM meta WHERE k='order_catalog_global'").fetchone()['val'])
+check(_cf[0]['n'] == 'Кофе' and _gl[0]['n'] == 'Global', 'Global ekranında kaydedilen liste ayrı anahtara gitti, Caffelito\'nunki değişmedi')
+check(pay(1)['order_catalog'][0]['n'] == 'Global', 'Global ekranı kendi listesini görür')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
 raise SystemExit(1 if FAIL else 0)
