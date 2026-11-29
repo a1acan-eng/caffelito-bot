@@ -873,6 +873,11 @@ def get_db():
         db.execute("ALTER TABLE branches ADD COLUMN trainee_enabled INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+    # Franchise (owner 2026-11-29): 'caffelito' | 'global'. Boş = caffelito.
+    try:
+        db.execute("ALTER TABLE branches ADD COLUMN brand TEXT")
+    except sqlite3.OperationalError:
+        pass
     # Şubelenen tablolara branch_id kolonu (eski DB'lerde yoksa ekle; hepsi ana şubeye = 1).
     # SQLite ALTER ADD COLUMN ... DEFAULT 1 mevcut satırları da 1 yapar.
     for _bt in ("users", "shifts", "cashreports", "orders", "std_acks"):
@@ -1197,6 +1202,175 @@ def branch_group_id(db, branch_id):
     if b and b.get("group_chat_id"):
         return str(b["group_chat_id"])
     return None
+
+
+# ═══ FRANCHISE (owner 2026-11-29): Caffelito ve Global Coffee AYRI işletmeler ═══
+# Her şubenin bir franchise'ı var. Çalışan, ATANDIĞI şubenin franchise'ını görür; diğerinin
+# şubeleri, çalışanları, grafiği ve raporları ona hiç gitmez. Owner üstteki düğmeyle geçer
+# (Global'a geçiş PIN'li). Veri SİLİNMEZ — yalnız uygulamaya giden payload süzülür.
+BRANDS = {"caffelito": "Caffelito", "global": "Global Coffee"}
+BRAND_DEFAULT = "caffelito"
+
+
+def branch_brand(db, bid):
+    try:
+        r = db.execute("SELECT brand FROM branches WHERE id=?", (int(bid or 0),)).fetchone()
+        b = (r["brand"] if r else None) or BRAND_DEFAULT
+        return b if b in BRANDS else BRAND_DEFAULT
+    except Exception:
+        return BRAND_DEFAULT
+
+
+def brand_branch_ids(db, brand):
+    out = set()
+    for r in db.execute("SELECT id, brand FROM branches").fetchall():
+        if ((r["brand"] or BRAND_DEFAULT) if (r["brand"] or BRAND_DEFAULT) in BRANDS else BRAND_DEFAULT) == brand:
+            out.add(int(r["id"]))
+    return out
+
+
+def user_home_brand(db, uid):
+    """Çalışanın franchise'ı = ATANDIĞI şubenin franchise'ı."""
+    try:
+        r = db.execute("SELECT COALESCE(branch_id, ?) AS b FROM users WHERE user_id=?",
+                       (DEFAULT_BRANCH_ID, int(uid))).fetchone()
+        return branch_brand(db, r["b"] if r else DEFAULT_BRANCH_ID)
+    except Exception:
+        return BRAND_DEFAULT
+
+
+def view_brand(db, uid):
+    """Ekranda hangi franchise görünüyor: owner → seçtiği (meta), diğerleri → kendi franchise'ı."""
+    try:
+        if get_role(db, uid) == "owner":
+            r = db.execute("SELECT val FROM meta WHERE k=?", (f"brand_view_{int(uid)}",)).fetchone()
+            b = (r["val"] if r else "") or BRAND_DEFAULT
+            return b if b in BRANDS else BRAND_DEFAULT
+    except Exception:
+        return BRAND_DEFAULT
+    return user_home_brand(db, uid)
+
+
+def brand_user_ids(db, brand):
+    """O franchise'ın çalışanları (atandığı şube) + owner'lar (ikisini de yönetir)."""
+    B = brand_branch_ids(db, brand)
+    out = set()
+    for r in db.execute("SELECT user_id, role, COALESCE(branch_id, ?) AS b FROM users", (DEFAULT_BRANCH_ID,)).fetchall():
+        if r["role"] == "owner" or int(r["b"] or 0) in B:
+            out.add(int(r["user_id"]))
+    return out
+
+
+def brand_filter_payload(db, uid, payload):
+    """Uygulamaya giden payload'dan DİĞER franchise'ın verisini çıkar (owner 2026-11-29)."""
+    from urllib.parse import quote, unquote
+    try:
+        brand = view_brand(db, uid)
+        B = brand_branch_ids(db, brand)
+        U = brand_user_ids(db, brand)
+        names = {display_name_for(db, u, fallback="") for u in U}
+        names |= {str(r["name"] or "") for r in db.execute("SELECT user_id, name FROM users").fetchall()
+                  if int(r["user_id"]) in U}
+    except Exception as e:
+        logger.warning(f"brand_filter_payload prep: {e}")
+        return payload
+    def inB(v):
+        try:
+            return int(v or 0) in B
+        except Exception:
+            return True
+    def inU(v):
+        try:
+            return int(v or 0) in U
+        except Exception:
+            return True
+    def flist(lst, ukeys=("uid", "user_id"), bkeys=("bid", "branch_id")):
+        if not isinstance(lst, list):
+            return lst
+        out = []
+        for x in lst:
+            if isinstance(x, dict):
+                if any(k in x and x[k] not in (None, "") for k in bkeys):
+                    k = next(k for k in bkeys if k in x and x[k] not in (None, ""))
+                    if not inB(x[k]):
+                        continue
+                elif any(k in x and x[k] not in (None, "") for k in ukeys):
+                    k = next(k for k in ukeys if k in x and x[k] not in (None, ""))
+                    if not inU(x[k]):
+                        continue
+            out.append(x)
+        return out
+    def fix(k, v):
+        if k == "branches":
+            return [x for x in v if inB(x.get("id"))]
+        if k in ("roster", "att", "open_shifts", "adv_pend", "kasa_reports"):
+            return flist(v)
+        if k == "baristas":
+            return [x for x in v if x.get("r") == "owner" or inB(x.get("bid"))]
+        if k == "kasa_index":
+            return [x for x in v if not isinstance(x, list) or inU(x[1])]
+        if k == "shift_tpl" and isinstance(v, dict):
+            return {c: x for c, x in v.items() if not isinstance(x, dict) or "bid" not in x or inB(x["bid"])}
+        if k == "shift_grid" and isinstance(v, dict):
+            return {c: x for c, x in v.items() if not str(c).split("-")[0].isdigit() or inU(str(c).split("-")[0])}
+        if k == "shift_rules" and isinstance(v, dict):
+            v = dict(v)
+            if isinstance(v.get("people"), dict):
+                v["people"] = {c: x for c, x in v["people"].items() if inU(c)}
+            if isinstance(v.get("caps"), dict):
+                v["caps"] = {c: x for c, x in v["caps"].items() if inB(c)}
+            return v
+        if k == "slots" and isinstance(v, dict):
+            return {c: x for c, x in v.items() if inB(c)}
+        if k == "cov_dash" and isinstance(v, dict):
+            v = dict(v)
+            for kk in ("branches", "gaps", "needs"):
+                if isinstance(v.get(kk), list):
+                    v[kk] = flist(v[kk])
+            return v
+        if k == "rep" and isinstance(v, dict):
+            v = dict(v)
+            v["shifts"] = flist(v.get("shifts") or [])
+            v["orders"] = flist(v.get("orders") or [])
+            v["fines"] = flist(v.get("fines") or [])
+            for kk in ("tips", "pays", "loans"):
+                v[kk] = [x for x in (v.get(kk) or []) if not isinstance(x, dict) or str(x.get("nm") or "") in names]
+            return v
+        if k == "cps" and isinstance(v, dict):
+            v = dict(v)
+            if isinstance(v.get("insp"), list):
+                v["insp"] = flist(v["insp"])
+            return v
+        if k == "gdebt" and isinstance(v, dict):
+            v = dict(v)
+            if isinstance(v.get("guests"), list):
+                v["guests"] = flist(v["guests"])
+            return v
+        return v
+    KEYS = {"branches", "roster", "att", "open_shifts", "adv_pend", "kasa_reports", "baristas", "kasa_index",
+            "shift_tpl", "shift_grid", "shift_rules", "slots", "cov_dash", "rep", "cps", "gdebt"}
+    out = []
+    allb = None
+    for part in payload.split("&"):
+        k, sep, v = part.partition("=")
+        if k == "branches":
+            allb = v
+        if k in KEYS and v:
+            try:
+                j = json.loads(unquote(v))
+                part = k + "=" + quote(json.dumps(fix(k, j), ensure_ascii=False))
+            except Exception as e:
+                logger.warning(f"brand filter {k}: {e}")
+        out.append(part)
+    out.append("brand=" + brand)
+    out.append("brands=" + quote(json.dumps([{"k": k, "n": n} for k, n in BRANDS.items()], ensure_ascii=False)))
+    if allb:
+        out.append("branches_x=" + allb)   # Между филиалами: franchise'lar arası alışveriş açık
+    try:
+        out.append("brand_pin=" + ("1" if db.execute("SELECT 1 FROM meta WHERE k='brand_pin_global'").fetchone() else "0"))
+    except Exception:
+        pass
+    return "&".join(out)
 
 
 def branch_ready(b):
@@ -9287,6 +9461,13 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
     if _pi["use_kpi"]:
         drinks_bonus = 0
         dessert_bonus = 0
+    # GLOBAL COFFEE (owner 2026-11-29): yalnız saatlik ücret — bardaklar SAYILIR ama bonus yok.
+    try:
+        if branch_brand(db, active["branch_id"] or user_branch_id(db, active["user_id"])) == "global":
+            drinks_bonus = 0
+            dessert_bonus = 0
+    except Exception:
+        pass
     # PARALEL: son kapanış — bardak bonusu önce çıkanlarla eşit bölünür.
     # Stajyer bonusu PAYLAŞMAZ: kapatan stajyerse bölme yok; önce çıkan stajyerler
     # bölene katılmaz (kasa yine tek kişide — yalnız para bölünmez).
@@ -9299,7 +9480,7 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
             try:
                 _ppi = barista_pay_info(db, int(_pr["user_id"]), branch_id=_bid)
                 _pp = get_caffelito_bonus(db) if _ppi["bonus_system"] == "caffelito" else get_prices(db)
-                _share = 0 if _ppi["use_kpi"] else int(calc_bonus(drinks, _pp) // _par_n)
+                _share = 0 if (_ppi["use_kpi"] or branch_brand(db, _bid) == "global") else int(calc_bonus(drinks, _pp) // _par_n)
                 # Bonus brüte girmez (kasadan nakit) → vardiya satırındaki pay bilgi amaçlı.
                 db.execute("UPDATE shifts SET bonus=COALESCE(bonus,0)+?, total=COALESCE(total,0)+?, "
                            "par_by=?, par_n=? WHERE id=?",
@@ -10910,7 +11091,8 @@ def build_hash_payload(db, user_id, name, sel_period=None):
                              "trainee": int((b["trainee_enabled"] if "trainee_enabled" in b.keys() else 0) or 0),
                              # Avans limiti için standart vardiya (girilmemişse otomatik tahmin)
                              "stdh": branch_std_hours(db, b["id"]),
-                             "stdh_set": 1 if (b.get("std_shift_h") or 0) else 0}
+                             "stdh_set": 1 if (b.get("std_shift_h") or 0) else 0,
+                             "brand": (b.get("brand") if b.get("brand") in BRANDS else BRAND_DEFAULT)}
                             for b in get_branches(db, only_active=False)]
         else:
             # BARISTA'YA DA ÇALIŞMA SAATLERİ GİDER. Eskiden sadece {id, name}
@@ -11678,7 +11860,7 @@ def build_hash_payload(db, user_id, name, sel_period=None):
         parts.append(f"cps={quote(json.dumps(_cps, ensure_ascii=False))}")
     except Exception as _e:
         logger.warning(f"cps payload failed: {_e}")
-    return "&".join(parts)
+    return brand_filter_payload(db, user_id, "&".join(parts))
 
 
 def nero_app_url():
@@ -15988,6 +16170,59 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await update.message.reply_text(
                 f"✅ CPS {per}: пул {fmt_sum(pool)} сум → {_wn}")
 
+        elif action in ("branch_brand_set", "brand_pin_set", "brand_switch"):
+            # FRANCHISE (owner 2026-11-29). Sonuç istemciye döner (sendR).
+            import hashlib as _hl
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}; return
+            _ph = lambda s: _hl.sha256(("nero-brand:" + str(s)).encode()).hexdigest()
+            _cur = db.execute("SELECT val FROM meta WHERE k='brand_pin_global'").fetchone()
+            if action == "branch_brand_set":
+                _b = str(data.get("brand") or "")
+                try:
+                    _bid = int(data.get("branch_id") or 0)
+                except Exception:
+                    _bid = 0
+                if _b not in BRANDS or not db.execute("SELECT 1 FROM branches WHERE id=?", (_bid,)).fetchone():
+                    context.result = {"ok": False, "error": "Неверные данные."}; return
+                db.execute("UPDATE branches SET brand=? WHERE id=?", (_b, _bid))
+                if _b == "global":
+                    # Global 7/24 çalışır (owner 2026-11-29): gece «kapalı saat» kesintisi yok.
+                    db.execute("UPDATE branches SET unpaid_win=0 WHERE id=?", (_bid,))
+                db.commit()
+                log_action(db, "branch_brand_set", user.id, user.first_name, None, None, {"branch_id": _bid, "brand": _b})
+                context.result = {"ok": True}
+                return
+            if action == "brand_pin_set":
+                _new = "".join(ch for ch in str(data.get("pin") or "") if ch.isdigit())
+                if not (4 <= len(_new) <= 8):
+                    context.result = {"ok": False, "error": "PIN — от 4 до 8 цифр."}; return
+                if _cur and _ph(str(data.get("old") or "")) != _cur["val"]:
+                    context.result = {"ok": False, "error": "Старый PIN неверный."}; return
+                db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('brand_pin_global', ?)", (_ph(_new),))
+                db.commit()
+                log_action(db, "brand_pin_set", user.id, user.first_name, None, None, {})
+                context.result = {"ok": True}
+                return
+            _b = str(data.get("brand") or "")
+            if _b not in BRANDS:
+                context.result = {"ok": False, "error": "Неверные данные."}; return
+            if _b == "global":
+                if not _cur:
+                    context.result = {"ok": False, "error": "Сначала задайте PIN для Global.", "need_pin": 1}; return
+                if _ph("".join(ch for ch in str(data.get("pin") or "") if ch.isdigit())) != _cur["val"]:
+                    log_action(db, "brand_switch_fail", user.id, user.first_name, None, None, {})
+                    context.result = {"ok": False, "error": "Неверный PIN."}; return
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"brand_view_{user.id}", _b))
+            # Çalışılan şube de o franchise'tan olsun (sipariş, kasa, ürün ekranları doğru yere).
+            _B = brand_branch_ids(db, _b)
+            if _B and acting_branch_id(db, user.id) not in _B:
+                db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"cur_branch_{user.id}", str(min(_B))))
+            db.commit()
+            log_action(db, "brand_switch", user.id, user.first_name, None, None, {"brand": _b})
+            context.result = {"ok": True, "brand": _b}
+
         elif action == "create_branch":
             db = get_db()
             if get_role(db, user.id) != "owner":
@@ -16000,10 +16235,13 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
             mx = db.execute("SELECT COALESCE(MAX(sort_order),0) AS m FROM branches").fetchone()["m"]
             # Yeni şube varsayılanları: работа 07:00–03:00, kapalı pencere (03:00–07:00)
             # ÖDENMEZ (unpaid_win=1 → toggle açık). Owner istediğinde Филиалы'de değiştirir.
+            # Franchise: owner hangi franchise'ı görüyorsa şube onun (Global'da açılan → Global).
+            _brand = str(data.get("brand") or "") or view_brand(db, user.id)
+            _brand = _brand if _brand in BRANDS else BRAND_DEFAULT
             cur = db.execute(
                 "INSERT INTO branches (name, group_chat_id, sort_order, active, created_at, "
-                "open_hour, close_hour, unpaid_win) VALUES (?,?,?,1,?,7,3,1)",
-                (bname, None, (mx or 0) + 1, now.isoformat()))
+                "open_hour, close_hour, unpaid_win, brand) VALUES (?,?,?,1,?,7,3,?,?)",
+                (bname, None, (mx or 0) + 1, now.isoformat(), 0 if _brand == "global" else 1, _brand))
             db.commit()
             log_action(db, "create_branch", user.id, user.first_name, None, None,
                        {"id": cur.lastrowid, "name": bname})
