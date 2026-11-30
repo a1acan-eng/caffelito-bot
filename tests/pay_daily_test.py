@@ -18,6 +18,7 @@ def act(uid, p):
     asyncio.run(bot.handle_webapp_data(bot._ShimUpdate(FB(), uid, f'U{uid}', None, json.dumps(p)), ctx))
     return getattr(ctx, 'result', None)
 db = bot.get_db()
+db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('global_since', '2020-01-01T03:00:00')")  # bu test defter başlangıcıyla ilgilenmez
 db.execute("INSERT OR REPLACE INTO branches (id,name,active,group_chat_id,sort_order,brand,unpaid_win) VALUES (3,'Черняевка',1,'-103',3,'global',0)")
 db.execute("INSERT OR REPLACE INTO branches (id,name,active,group_chat_id,sort_order) VALUES (1,'C5',1,'-101',1)")
 db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (1,'Owner','owner',1,1,1)")
