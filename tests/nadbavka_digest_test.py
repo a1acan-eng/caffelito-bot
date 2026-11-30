@@ -70,4 +70,11 @@ act(1, {'action': 'digest_sub_set', 'target': 9, 'on': 0})
 SENT.clear(); db.execute("DELETE FROM meta WHERE k='digest_sent'"); db.commit()
 asyncio.run(bot.digest_run(FB(), db, now.replace(hour=23, minute=0)))
 check(sorted({x[1] for x in SENT if x[0] == 'msg'}) == [1], 'kapatınca yalnız owner')
+# Elle alınan PDF de havuzu aktarır
+db.execute("INSERT INTO fines (user_id,amount,reason,type,period,added_by,created_at) VALUES (5,70000,'x','manual',?,1,?)", (per, now.isoformat()))
+db.commit()
+check(bot.f2s_pool(db, 1)[2] == 70000, 'yeni ceza havuzda')
+act(1, {'action': 'payroll_pdf_all', 'period': per, 'decade': 3})
+check(bot.f2s_pool(db, 1)[2] == 0 and bot.nadbavka_of(bot.calc_summary(db, 1, per)['adjustments_list']) == 616000,
+      'elle PDF: havuz maaşa geçti (546.000 + 70.000)')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
