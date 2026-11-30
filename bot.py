@@ -11965,10 +11965,14 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
              "n": (_r["display_name"] or _r["name"] or ("ID " + str(_r["user_id"]))),
              "bid": int(_r["branch_id"] or 1), "sp": int(_r["sp"] or 0), "spf": (_r["spf"] or "") if _r["sp"] else ""}
             for _r in db.execute(
-                "SELECT user_id, name, display_name, COALESCE(branch_id,1) AS branch_id, COALESCE(suspended,0) AS sp, "
-                "suspended_from AS spf "
-                "FROM users WHERE COALESCE(approved,0)=1 AND COALESCE(archived,0)=0 "
-                "ORDER BY COALESCE(display_name,name)").fetchall()]
+                "SELECT u.user_id, u.name, u.display_name, COALESCE(u.branch_id,1) AS branch_id, COALESCE(u.suspended,0) AS sp, "
+                "u.suspended_from AS spf "
+                "FROM users u LEFT JOIN salary_categories c ON c.id=u.salary_cat_id "
+                "WHERE COALESCE(u.approved,0)=1 AND COALESCE(u.archived,0)=0 "
+                # Takip edenler (наблюдатель / şef) vardiya çalışmaz → График'te satırları olmaz (owner 2026-11-30).
+                "AND COALESCE(u.role,'')<>'observer' "
+                "AND NOT (COALESCE(c.slot_role,'')='observer' AND COALESCE(u.role,'')<>'owner') "
+                "ORDER BY COALESCE(u.display_name,u.name)").fetchall()]
     except Exception as e:
         logger.warning(f"roster: {e}")
         _roster = []
