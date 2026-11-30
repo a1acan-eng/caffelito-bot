@@ -18,7 +18,8 @@ db.execute("INSERT INTO adjustments (user_id,amount,note,period,branch_id,added_
            (per, now.isoformat()))
 db.commit()
 ids = [p[0] for p in bot.payroll_people(db, per)]
-check(10 in ids and 1 not in ids, 'vardiyası olmayan owner listede yok (yalnız aktarım)')
+# 2026-11-30: owner kuralı değişti — ceza→maaş aktarımı (Надбавка) owner'ı listeye SOKAR (maaşını şef öder).
+check(10 in ids and 1 in ids, 'vardiyası olmayan owner Надбавка ile listede')
 db.execute("INSERT INTO shifts (user_id,start_time,end_time,hours,hourly_pay,total,period,branch_id,date) VALUES (1,?,?,6,150000,150000,?,1,?)",
            (now.replace(hour=9).isoformat(), now.replace(hour=15).isoformat(), per, now.strftime('%Y-%m-%d')))
 db.commit()

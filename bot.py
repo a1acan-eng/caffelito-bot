@@ -904,6 +904,7 @@ def get_db():
     # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
     for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
                       ("salary_categories", "brand TEXT"), ("cashreports", "day_close INTEGER DEFAULT 0"),
+                      ("users", "digest_on INTEGER DEFAULT 0"),
                       ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
@@ -8857,6 +8858,33 @@ def f2s_close_old(db, owner_id):
         return 0
 
 
+NADBAVKA_LBL = "Надбавка"   # PDF'te ceza→maaş aktarımının adı (owner 2026-11-30: «kimse bilmesin»)
+
+
+def nadbavka_of(adj_list):
+    """adjustments_list'teki ceza→maaş ([f2s]) satırlarının toplamı."""
+    return sum(int(a.get("amount") or 0) for a in (adj_list or []) if F2S_TAG in str(a.get("note") or ""))
+
+
+def f2s_move_all(db, owner_id):
+    """Maaş günü (owner 2026-11-30): açık ceza havuzunun TAMAMI owner'ın bu ayki maaşına geçer.
+    Döner: geçen tutar."""
+    try:
+        left = f2s_pool(db, int(owner_id))[2]
+        if left <= 0:
+            return 0
+        ok, _err, aid = f2s_move(db, int(owner_id), left)
+        if not ok or not aid:
+            return 0
+        got = int(db.execute("SELECT amount FROM adjustments WHERE id=?", (int(aid),)).fetchone()["amount"] or 0)
+        log_action(db, "f2s_auto", 0, "Nero", int(owner_id), display_name_for(db, int(owner_id), fallback="Owner"),
+                   {"amount": got, "adj_id": int(aid)})
+        return got
+    except Exception as e:
+        logger.warning(f"f2s_move_all {owner_id}: {e}")
+        return 0
+
+
 def f2s_pool(db, owner_id):
     """(toplam_ceza, maaşa_geçen, açık) — açık = henüz alınmamış (elden de, maaşa da) cezalar."""
     oid = int(owner_id)
@@ -10517,7 +10545,7 @@ def build_payroll_pdf(db, user_id, period, name=""):
         head("КОРРЕКТИРОВКИ")
         for _a in _adj:
             _v = int(_a.get("amount") or 0)
-            row(str(_a.get("note") or "—")[:60],
+            row((NADBAVKA_LBL if F2S_TAG in str(_a.get("note") or "") else str(_a.get("note") or "—"))[:60],
                 ("+" if _v >= 0 else "−") + _pdf_fmt(abs(_v)), 9.5)
         row("Итого корректировки", _pdf_fmt(su.get("adjustments")), 10, "B", gap=7)
 
@@ -10607,6 +10635,11 @@ def decade_statement(db, uid, period, k):
             return int(db.execute(f"SELECT COALESCE(SUM(amount),0) FROM {tbl} WHERE user_id=? AND period=? AND " + w2,
                                   (uid, period) + tuple(a2)).fetchone()[0] or 0)
         tips, fines, adj = q("tips"), q("fines"), q("adjustments")
+        # Ceza→maaş aktarımı ayrı kalem: PDF'te «Надбавка» (owner 2026-11-30).
+        w6, a6 = where("COALESCE(created_at,'')")
+        nad = int(db.execute("SELECT COALESCE(SUM(amount),0) FROM adjustments WHERE user_id=? AND period=? "
+                             "AND note LIKE ? AND " + w6, (uid, period, f"%{F2S_TAG}%") + tuple(a6)).fetchone()[0] or 0)
+        adj -= nad
         adv_hi = min(hi, today).isoformat()
         w3, a3 = where("i.due_date")
         adv = int(db.execute(
@@ -10629,14 +10662,14 @@ def decade_statement(db, uid, period, k):
             rout = 0
         work = sum(int(x.get("hourly_pay") or 0) + int(x.get("overtime") or 0) for x in shifts)
         bonus = sum(int(x.get("bonus") or 0) for x in shifts)
-        return {"shifts": shifts, "work": work, "tips": tips, "fines": fines, "adj": adj, "adv": adv,
+        return {"shifts": shifts, "work": work, "tips": tips, "fines": fines, "adj": adj, "nad": nad, "adv": adv,
                 "res": res, "rout": rout, "bonus": bonus,
                 "hours": round(sum(float(x.get("hours") or 0) for x in shifts), 2)}
     d = span(a, b)
     d["branches"] = payroll_branch_split(db, d["shifts"])
     # «за декаду» = o dönemin KAZANCI: rezervden çekilen para kazanç değildir (owner
     # 2026-10-30) — yalnız yürüyen hesaba (ödenecek) girer.
-    d["net"] = d["work"] + d["tips"] - d["fines"] - d["adv"] - d["res"] + d["adj"]
+    d["net"] = d["work"] + d["tips"] - d["fines"] - d["adv"] - d["res"] + d["adj"] + d["nad"]
     c = span(m0, b)
     extra = 0
     if k == 3:
@@ -10645,7 +10678,7 @@ def decade_statement(db, uid, period, k):
             extra = int(su.get("ot_month") or 0) + int(su.get("product_bonus") or 0)
         except Exception:
             extra = 0
-    cum = c["work"] + c["tips"] - c["fines"] - c["adv"] - c["res"] + c["rout"] + c["adj"] + extra
+    cum = c["work"] + c["tips"] - c["fines"] - c["adv"] - c["res"] + c["rout"] + c["adj"] + c["nad"] + extra
     pays = [dict(r) for r in db.execute(
         "SELECT id, amount, paid_at, kind, note FROM payments WHERE user_id=? AND period=? ORDER BY paid_at",
         (uid, period)).fetchall()]
@@ -10713,7 +10746,8 @@ def payroll_people(db, period):
         if (u["role"] or "") == "owner":
             # Owner da ara sıra çalışıyor (owner 2026-10-31): o ay VARDİYASI ya da
             # kazancı varsa listeye girer; yalnız ceza aktarımı vb. ile girmez.
-            if not (su.get("shifts") or int(su.get("gross") or 0)):
+            # Надбавка (ceza→maaş, owner 2026-11-30) da artık listeye sokar — maaşını şef öder.
+            if not (su.get("shifts") or int(su.get("gross") or 0) or nadbavka_of(su.get("adjustments_list"))):
                 continue
         else:
             has = bool(su.get("shifts")) or any(int(su.get(k) or 0) for k in
@@ -10797,6 +10831,9 @@ def build_payroll_decade_pdf(db, period, k):
     adj = S_(lambda d: d["dec"]["adj"])
     if adj:
         row("Корректировки и переводы", ("+" if adj >= 0 else "−") + _pdf_fmt(abs(adj)), 9.5)
+    nad = S_(lambda d: d["dec"].get("nad", 0))
+    if nad:
+        row(NADBAVKA_LBL, "+" + _pdf_fmt(nad), 9.5)
     row("Уже выплачено в этом месяце", "−" + _pdf_fmt(S_(lambda d: d["paid"])), 9.5)
     _xn = sum(1 for v in XF.values() for x in v if x["a"] > 0)
     if _xn:
@@ -10837,6 +10874,8 @@ def build_payroll_decade_pdf(db, period, k):
             parts.append("из резерва (к выплате, не заработок) +" + _pdf_fmt(d["rout"]))
         if d["adj"]:
             parts.append(("корр./переводы +" if d["adj"] > 0 else "корр./переводы −") + _pdf_fmt(abs(d["adj"])))
+        if d.get("nad"):
+            parts.append(NADBAVKA_LBL.lower() + " +" + _pdf_fmt(d["nad"]))
         if ds["extra"]:
             parts.append("за месяц +" + _pdf_fmt(ds["extra"]))
         line("   за декаду " + _pdf_fmt(d["net"]) + ((" · " + " · ".join(parts)) if parts else ""), 8.5, "", gap=5.5, col=MID)
@@ -11059,8 +11098,11 @@ def build_payroll_all_pdf(db, period):
         row("Резерв", "−" + _pdf_fmt(T["res_ded"]), 9.5)
     if T["res_out"]:
         row("Из резерва", "+" + _pdf_fmt(T["res_out"]), 9.5)
-    if T["adjustments"]:
-        row("Корректировки и переводы", ("+" if T["adjustments"] >= 0 else "−") + _pdf_fmt(abs(T["adjustments"])), 9.5)
+    _ndT = sum(nadbavka_of(p[3].get("adjustments_list")) for p in people)
+    if T["adjustments"] - _ndT:
+        row("Корректировки и переводы", ("+" if T["adjustments"] - _ndT >= 0 else "−") + _pdf_fmt(abs(T["adjustments"] - _ndT)), 9.5)
+    if _ndT:
+        row(NADBAVKA_LBL, "+" + _pdf_fmt(_ndT), 9.5)
     if T["paid"]:
         row("Уже выплачено", "−" + _pdf_fmt(T["paid"]), 9.5)
     _xn = sum(1 for v in XF.values() for x in v if x["a"] > 0)
@@ -11097,9 +11139,12 @@ def build_payroll_all_pdf(db, period):
             v = int(su.get(k) or 0)
             if v:
                 parts.append(f"{lbl} {sg}{_pdf_fmt(v)}")
-        adj = int(su.get("adjustments") or 0)
+        _nd = nadbavka_of(su.get("adjustments_list"))
+        adj = int(su.get("adjustments") or 0) - _nd
         if adj:
             parts.append(("корр./переводы +" if adj > 0 else "корр./переводы −") + _pdf_fmt(abs(adj)))
+        if _nd:
+            parts.append(NADBAVKA_LBL.lower() + " +" + _pdf_fmt(_nd))
         line("   начислено " + _pdf_fmt(su.get("gross")) + ((" · " + " · ".join(parts)) if parts else ""),
              8.5, "", gap=5.5, col=(110, 96, 74))
         if int(su.get("bonus") or 0):
@@ -12074,7 +12119,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             "SELECT user_id, name, username, role, display_name, password, authorized, "
             "COALESCE(archived,0) AS archived, archived_at, COALESCE(branch_id,1) AS branch_id, "
             "salary_cat_id, COALESCE(op_fine_off,0) AS op_fine_off, COALESCE(close_free,0) AS close_free, "
-            "night_mode, COALESCE(pay_daily,0) AS pay_daily "
+            "night_mode, COALESCE(pay_daily,0) AS pay_daily, COALESCE(digest_on,0) AS digest_on "
             "FROM users WHERE COALESCE(approved,0)=1 "
             "ORDER BY COALESCE(archived,0), COALESCE(display_name,name)").fetchall()
         baristas = []
@@ -12175,6 +12220,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "cfree": 1 if (b["close_free"] if "close_free" in b.keys() else 0) else 0,
                 "pday": 1 if (b["pay_daily"] if "pay_daily" in b.keys() else 0) else 0,
                 "hb": _hbx, "hx": _hxx,
+                "dgs": 1 if (b["digest_on"] if "digest_on" in b.keys() else 0) else 0,
                 "nmode": (None if ("night_mode" not in b.keys() or b["night_mode"] is None) else int(b["night_mode"])),
                 "intern": (lambda _i: (dict(_i, opts=intern_cat_options(db, b["user_id"])) if _i else None))(intern_info(db, b["user_id"])),
                 # Kasadan alınan borç (Долги гостей, Nero ID ile bağlı) kartta da görünsün (owner 2026-11-02).
@@ -16888,6 +16934,25 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "update_branch", user.id, user.first_name, None, None,
                        {"id": bid, "fields": {k: data.get(k) for k in ("name", "active") if data.get(k) is not None}})
             await update.message.reply_text("✅ Филиал обновлён.")
+
+        elif action == "digest_sub_set":
+            # Утренняя сводка: kime gitsin — kişi başına (owner 2026-11-30).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                tid = int(data.get("target") or 0)
+            except Exception:
+                tid = 0
+            if not tid or not db.execute("SELECT 1 FROM users WHERE user_id=?", (tid,)).fetchone():
+                context.result = {"ok": False, "error": "Сотрудник не найден."}
+                return
+            _on = 1 if int(data.get("on") or 0) else 0
+            db.execute("UPDATE users SET digest_on=? WHERE user_id=?", (_on, tid))
+            db.commit()
+            log_action(db, "digest_sub_set", user.id, user.first_name, tid, display_name_for(db, tid), {"on": _on})
+            context.result = {"ok": True, "on": _on}
 
         elif action == "gday_set":
             # «Закрыть сутки» ayarı — şube başına (owner 2026-11-30).
@@ -23506,6 +23571,9 @@ async def payday_run(bot_obj, db, now):
     row = db.execute("SELECT val FROM meta WHERE k='payday_sent'").fetchone()
     if row and row["val"] == tag:
         return None
+    # Maaş günü: sahiplerin açık ceza havuzu maaşa geçer (PDF'te «Надбавка»).
+    for _o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+        f2s_move_all(db, int(_o["user_id"]))
     blob = build_payroll_decade_pdf(db, per, k)
     a, b = decade_bounds(per, k)
     fname = f"Nero_zarplata_vse_{per}_{a.day:02d}-{b.day:02d}.pdf"
@@ -23650,7 +23718,9 @@ async def digest_run(bot_obj, db, now=None):
     db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('digest_sent',?)", (tag,))
     db.commit()
     txt = digest_text(db, now)
-    for o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+    # Alıcılar: owner'lar + owner'ın kartından açtığı kişiler (ör. şef — owner 2026-11-30).
+    for o in db.execute("SELECT user_id FROM users WHERE role='owner' OR (COALESCE(digest_on,0)=1 "
+                        "AND COALESCE(approved,0)=1 AND COALESCE(archived,0)=0)").fetchall():
         try:
             await bot_obj.send_message(int(o["user_id"]), txt, parse_mode="HTML")
         except Exception as e:
