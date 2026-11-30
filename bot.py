@@ -1253,6 +1253,48 @@ def branch_brand(db, bid):
         return BRAND_DEFAULT
 
 
+# ── FRANCHISE MODÜLLERİ (owner 2026-11-30) ────────────────────────────────────
+# Her franchise'ta özellikler ayrı açılıp kapanır. Kapalı modül: ekranlardan kalkar,
+# sunucu ilgili işlemleri REDDEDER, otomatik süreçler (açılış cezası, rezerv katkısı)
+# çalışmaz. Veri silinmez — açınca olduğu gibi döner.
+MODULES = {"adv": "Авансы и резерв", "cps": "CPS и проверка", "fines": "Штрафы", "tips": "Чаевые и переводы"}
+MODULE_DEFAULTS = {"caffelito": {"adv": 1, "cps": 1, "fines": 1, "tips": 1},
+                   "global": {"adv": 0, "cps": 0, "fines": 1, "tips": 1}}
+# Yeni kayıt açan işlemler (karar/geri alma/eski kaydı kapatma serbest kalır).
+MODULE_ACTIONS = {
+    "adv": {"adv_request", "adv_grant", "adv_instant", "adv_manual", "loan_request", "loan_grant",
+            "reserve_start", "reserve_withdraw"},
+    "cps": {"cps_event_add", "cps_insp_add", "cps_insp_bonus", "cps_bonus_set", "cps_deduct_apply", "cps_pool_confirm"},
+    "fines": {"fine", "op_approve"},
+    "tips": {"tip_distribute", "xfer_send"},
+}
+
+
+def brand_mods(db, brand):
+    brand = brand if brand in BRANDS else BRAND_DEFAULT
+    m = dict(MODULE_DEFAULTS.get(brand, MODULE_DEFAULTS["caffelito"]))
+    try:
+        r = db.execute("SELECT val FROM meta WHERE k=?", (f"mods_{brand}",)).fetchone()
+        if r and r["val"]:
+            j = json.loads(r["val"])
+            if isinstance(j, dict):
+                m.update({k: 1 if int(j[k] or 0) else 0 for k in MODULES if k in j})
+    except Exception:
+        pass
+    return m
+
+
+def mod_on(db, brand, key):
+    return bool(brand_mods(db, brand).get(key, 1))
+
+
+def action_module(action):
+    for k, acts in MODULE_ACTIONS.items():
+        if action in acts:
+            return k
+    return None
+
+
 def brand_branch_ids(db, brand):
     out = set()
     for r in db.execute("SELECT id, brand FROM branches").fetchall():
@@ -1640,6 +1682,7 @@ def brand_filter_payload(db, uid, payload):
         out.append(part)
     out.append("brand=" + brand)
     out.append("gsince=" + quote(global_since(db)))
+    out.append("mods=" + quote(json.dumps(brand_mods(db, brand))))
     out.append("brands=" + quote(json.dumps([{"k": k, "n": n} for k, n in BRANDS.items()], ensure_ascii=False)))
     if allb:
         out.append("branches_x=" + allb)   # Между филиалами: franchise'lar arası alışveriş açık
@@ -5728,6 +5771,8 @@ def op_register(db, shift_row, why=None):
         # Global Coffee 7/24 çalışır, Caffelito'nun açılış kuralı orada yok (owner 2026-11-29).
         if branch_brand(db, sh.get("branch_id")) == "global":
             _why.append("Global Coffee: правило открытия не действует"); return None
+        if not mod_on(db, branch_brand(db, sh.get("branch_id")), "fines"):
+            _why.append("модуль «Штрафы» выключен"); return None
         # Kişiye özel kapalı (owner 2026-10-04): stajyer ya da herhangi bir çalışan.
         try:
             _ofo = db.execute("SELECT COALESCE(op_fine_off,0) AS o FROM users WHERE user_id=?",
@@ -8406,6 +8451,8 @@ def reserve_sync(db, user_id, cfg=None, today=None):
     cfg = cfg or reserve_cfg(db)
     if not cfg["started"]:
         return 0
+    if not mod_on(db, user_home_brand(db, user_id), "adv"):
+        return 0   # «Авансы и резерв» bu franchise'ta kapalı
     u = _reserve_user_row(db, user_id)
     # Owner Reserve'e girmez; arşivdeki/stajyer kişiye katkı yazılmaz.
     if (not u or u["archived"] or (u["role"] or "") == "owner" or u["reserve_off"] or u["reserve_cancelled"]
@@ -14117,6 +14164,22 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
         _tok = LEDGER_BRAND.set(_lb)
     except Exception as e:
         logger.warning(f"ledger wrap: {e}")
+    # Kapalı modül işlemi (owner 2026-11-30): ekranda yoksa da sunucu kabul etmez.
+    try:
+        _act0 = (json.loads(update.effective_message.web_app_data.data) or {}).get("action") or ""
+        _mk = action_module(_act0)
+        if _mk and _lb and not mod_on(get_db(), _lb, _mk):
+            _msg0 = f"⛔ «{MODULES[_mk]}» выключено в {BRANDS.get(_lb, _lb)}."
+            context.result = {"ok": False, "error": _msg0, "mod_off": _mk}
+            try:
+                await update.message.reply_text(_msg0)
+            except Exception:
+                pass
+            if _tok is not None:
+                LEDGER_BRAND.reset(_tok)
+            return
+    except Exception as e:
+        logger.warning(f"module gate: {e}")
     try:
         return await _handle_webapp_data_inner(update, context)
     finally:
@@ -16934,6 +16997,24 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "update_branch", user.id, user.first_name, None, None,
                        {"id": bid, "fields": {k: data.get(k) for k in ("name", "active") if data.get(k) is not None}})
             await update.message.reply_text("✅ Филиал обновлён.")
+
+        elif action == "mods_set":
+            # Franchise modülleri aç/kapa (owner 2026-11-30).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            _mb = str(data.get("brand") or view_brand(db, user.id))
+            _mk = str(data.get("key") or "")
+            if _mb not in BRANDS or _mk not in MODULES:
+                context.result = {"ok": False, "error": "Неверные данные."}
+                return
+            _mm = brand_mods(db, _mb)
+            _mm[_mk] = 1 if int(data.get("on") or 0) else 0
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"mods_{_mb}", json.dumps(_mm)))
+            db.commit()
+            log_action(db, "mods_set", user.id, user.first_name, None, None, {"brand": _mb, "key": _mk, "on": _mm[_mk]})
+            context.result = {"ok": True, "mods": _mm}
 
         elif action == "digest_sub_set":
             # Утренняя сводка: kime gitsin — kişi başına (owner 2026-11-30).
