@@ -12076,6 +12076,21 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             bs = calc_summary(db, b["user_id"], _selp)
             _LB = LEDGER_BRAND.get()
             _LG = _Ledger(db, b["user_id"], _LB) if _LB in BRANDS else None
+            # Başka franchise'a bağlı kişi (ör. Caffelito listesinde Global çalışanı): kartın
+            # ÖN yüzü kendi franchise'ının parası — çevirince bu ekranın franchise'ı (owner 2026-11-30).
+            _hbx, _hxx = None, None
+            try:
+                if _LB in BRANDS and b["role"] != "owner":
+                    _hbx = user_home_brand(db, b["user_id"])
+                    if _hbx != _LB:
+                        _hs = calc_summary(db, b["user_id"], _selp, brand=_hbx)
+                        _hxx = {"h": _hs["hours"], "paid": _hs["paid"], "net": _hs["net"],
+                                "sc": _hs["shifts_count"], "b": _hs["bonus"]}
+                    else:
+                        _hbx = None
+            except Exception as _e_hb:
+                logger.warning(f"home brand card {b['user_id']}: {_e_hb}")
+                _hbx, _hxx = None, None
             # Bu baristanın SEÇİLİ AYdaki bitmiş vardiyaları (owner "kim, ne zaman çalıştı" görsün)
             _rsh = db.execute(
                 "SELECT id, start_time, end_time, hours, hourly_pay, bonus, branch_id, "
@@ -12140,6 +12155,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "opoff": 1 if (b["op_fine_off"] if "op_fine_off" in b.keys() else 0) else 0,
                 "cfree": 1 if (b["close_free"] if "close_free" in b.keys() else 0) else 0,
                 "pday": 1 if (b["pay_daily"] if "pay_daily" in b.keys() else 0) else 0,
+                "hb": _hbx, "hx": _hxx,
                 "nmode": (None if ("night_mode" not in b.keys() or b["night_mode"] is None) else int(b["night_mode"])),
                 "intern": (lambda _i: (dict(_i, opts=intern_cat_options(db, b["user_id"])) if _i else None))(intern_info(db, b["user_id"])),
                 # Kasadan alınan borç (Долги гостей, Nero ID ile bağlı) kartta da görünsün (owner 2026-11-02).
