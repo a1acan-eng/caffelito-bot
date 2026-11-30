@@ -78,7 +78,7 @@ _x_prev = db.execute("SELECT * FROM shifts WHERE id=?", (_x_old,)).fetchone()
 check(_x_prev['end_time'] is not None and _x_prev['end_time'][:16] == _x_new['start_time'][:16],
       f"bölünme aynı dakikada: {_x_prev['end_time'][:16]} → {_x_new['start_time'][:16]}")
 _x_pay = db.execute("SELECT amount FROM payments WHERE shift_id=?", (_x_old,)).fetchone()
-_x_exp = int(3 * int(_x_prev['rate'] or 0))
+_x_exp = -(-int(3 * int(_x_prev['rate'] or 0)) // 5000) * 5000   # bir üstteki 5.000
 check(_x_pay and _x_exp > 0 and _x_pay['amount'] == _x_exp, f"03:00'e kadarki 3 saatin maaşı kasadan ({_x_pay and _x_pay['amount']} = {_x_exp})")
 cr = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()
 check(cr['user_id'] == 7 and cr['salary_out'] == 300000 + _x_exp and cr['kassa'] == 1000000 - 300000 - _x_exp,
@@ -115,4 +115,24 @@ check(bot.gday_state(db, 3)['allowed'] is False or _from2 < (now - timedelta(hou
       'bugünkü saatten önce: dünden beri kapandıysa bekler')
 check(act(1, {'action': 'gday_set', 'branch_id': 3, 'on': 1, 'from': ''}).get('ok') and bot.gday_state(db, 3)['allowed'], 'saatsiz: her zaman')
 check(bot.gday_cfg(db, 1) == {'on': 1, 'from': ''}, 'ayar yoksa varsayılan: açık, saatsiz')
+# Yuvarlama (owner 2026-11-30): kasadan alınan maaş bir üstteki 5.000
+check(bot.global_round_pay(287083) == 290000 and bot.global_round_pay(285000) == 285000
+      and bot.global_round_pay(280001) == 285000 and bot.global_round_pay(0) == 0, 'global_round_pay: 287.083→290.000, 285.000 kalır')
+check(bot.global_round_pay(280000, 3000) == 282000, 'переработка varsa toplam yuvarlanır (280.000+3.000 → 285.000)')
+_r_st = (now - timedelta(hours=11, minutes=29)).replace(second=0, microsecond=0)
+db.execute("INSERT INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (20,'Round','barista',1,1,3)")
+db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,start_time,branch_id,shift_role,rate) "
+           "VALUES (20,0,'{}',?,?,?,?,3,'barista',25000)", (_r_st.strftime('%Y-%m-%d'), _r_st.strftime('%Y-%m'), _r_st.isoformat(), _r_st.isoformat()))
+db.commit()
+_r = bot.end_shift(db, 20, {}, custom_end=_r_st.replace() .__add__(timedelta(hours=11, minutes=29)).isoformat())
+_rp = db.execute("SELECT amount FROM payments WHERE shift_id=?", (_r['id'],)).fetchone()
+check(_r['hourly_pay'] == 290000 and _rp and _rp['amount'] == 290000,
+      f"11 saat 29 dk × 25.000 = 287.083 → kasadan 290.000 ({_r['hourly_pay']}, {_rp and _rp['amount']})")
+# Caffelito vardiyası yuvarlanmaz
+db.execute("INSERT INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (21,'Caf','barista',1,1,1)")
+db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,start_time,branch_id,shift_role,rate) "
+           "VALUES (21,0,'{}',?,?,?,?,1,'barista',25000)", (_r_st.strftime('%Y-%m-%d'), _r_st.strftime('%Y-%m'), _r_st.isoformat(), _r_st.isoformat()))
+db.commit()
+_c = bot.end_shift(db, 21, {}, custom_end=(_r_st + timedelta(hours=11, minutes=29)).isoformat())
+check(_c['hourly_pay'] % 5000 != 0, f"Caffelito vardiyası olduğu gibi ({_c['hourly_pay']})")
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)

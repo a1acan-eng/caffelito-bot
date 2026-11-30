@@ -1395,6 +1395,21 @@ GLOBAL_SINCE_DEFAULT = "2026-11-30T03:00:00"
 GLOBAL_DAY_H = 3
 
 
+GLOBAL_PAY_STEP = 5000
+
+
+def global_round_pay(hourly_pay, overtime=0):
+    """Global (owner 2026-11-30): maaş kasadan nakit alınır → bozuk para çıkmasın. Vardiyanın
+    maaşı (saatlik + переработка) BİR ÜSTTEKİ 5.000'e yuvarlanır (287.000 → 290.000;
+    285.000 olduğu gibi). Fark saatlik kısma eklenir. Döner: yeni hourly_pay."""
+    hp, ot = int(hourly_pay or 0), int(overtime or 0)
+    tot = hp + ot
+    if tot <= 0:
+        return hp
+    r = -(-tot // GLOBAL_PAY_STEP) * GLOBAL_PAY_STEP
+    return hp + (r - tot)
+
+
 def global_since(db):
     try:
         r = db.execute("SELECT val FROM meta WHERE k='global_since'").fetchone()
@@ -9814,6 +9829,10 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
                 ot_shift = int(ot_h * _val)
     except Exception:
         ot_shift, ot_h = 0, 0.0
+    # Global: kasadan alınan maaş yuvarlak olsun (bir üstteki 5.000).
+    if branch_brand(db, _bid) == "global":
+        hourly_pay = global_round_pay(hourly_pay, ot_shift)
+        total = hourly_pay + bonus
     db.execute(
         "UPDATE shifts SET end_time=?, hours=?, drinks=?, bonus=?, hourly_pay=?, total=?, note=?, "
         "desserts=?, dessert_bonus=?, overtime=?, overtime_h=?, par_light=?, par_n=?, par_with=?, "
@@ -17605,6 +17624,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         ot_shift = int(ot_h * _rate * (_val / 100.0)) if _otc.get("type") == "percent" else int(ot_h * _val)
                 except Exception:
                     ot_shift, ot_h = 0, 0.0
+                # Global: düzeltilen vardiyanın maaşı da yuvarlak (bir üstteki 5.000).
+                if branch_brand(db, sh["branch_id"]) == "global":
+                    hourly_pay = global_round_pay(hourly_pay, ot_shift)
                 total = hourly_pay + _bonus
                 db.execute(
                     "UPDATE shifts SET start_time=?, end_time=?, hours=?, hourly_pay=?, total=?, "
