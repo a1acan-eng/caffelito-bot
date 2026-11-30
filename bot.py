@@ -18695,6 +18695,21 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             _cr_asst = (int(_cr_pi.get("does_kasa", 1) or 0) == 0
                         or (_cr_pi.get("slot_role") or "barista") == "assistant"
                         or _cr_row_role(_cr_ref) == "assistant")
+            # STAJYER TEK BAŞINA (owner 2026-11-30, canlı: Karina pazar günü tek başınaydı,
+            # kapanışta kasa/bardak adımı yoktu → owner kategoriyi barista yapmak zorunda kaldı
+            # ve bütün vardiya barista ставкаsıyla ödendi). Şubede başka AÇIK vardiya yoksa
+            # kasayı ve bardakları o kapatır; ставка/rol değişmez, bardak bonusu almaz.
+            if _cr_asst and _cr_ref is not None:
+                try:
+                    _solo_other = db.execute(
+                        "SELECT 1 FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NULL "
+                        "AND start_time IS NOT NULL AND user_id!=? LIMIT 1",
+                        (int(_cr_bid or 1), user.id)).fetchone()
+                    if not _solo_other:
+                        _cr_asst = False
+                        data["daily_pay"] = 0
+                except Exception as _e_solo:
+                    logger.warning(f"intern solo kasa: {_e_solo}")
             # Paralel: önce çıkan barista kasa raporu VERMEZ (kasayı son çıkan kapatır).
             try:
                 if (not _day_close and not _my_act_cr_pre and _cr_ref is not None and "par_light" in _cr_ref.keys()
