@@ -57,6 +57,11 @@ check(s8['paid'] == 300000 and s8['net'] == 0, f"kart: alınan 300.000, alacak 0
 # 4) «Закрыть сутки»: Xasanbey vardiyadayken, vardiya kapanmadan
 check(act(7, {'action': 'shift_start', 'branch_id': 3}) is None or bot.get_active_shift(db, 7) is not None, 'Xasanbey Global\'da açtı')
 check(bot.get_active_shift(db, 7) is not None, 'vardiya açık')
+# Xasanbey 3 saattir vardiyada (ör. 00:00'da açtı, şimdi 03:00)
+_x_start = (now - timedelta(hours=3)).replace(microsecond=0)
+db.execute("UPDATE shifts SET start_time=?, created_at=? WHERE user_id=7 AND end_time IS NULL", (_x_start.isoformat(), _x_start.isoformat()))
+db.commit()
+_x_old = bot.get_active_shift(db, 7)['id']
 db.execute("INSERT INTO cashreports (user_id,user_name,date,period,created_at,branch_id,cups_total) VALUES (9,'A',?,?,?,3,0)",
            ((now - timedelta(hours=24)).strftime('%Y-%m-%d'), now.strftime('%Y-%m'), (now - timedelta(hours=24)).isoformat()))
 db.commit()
@@ -67,12 +72,20 @@ SENT.clear()
 act(7, {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [{'n': 'Стакан 300', 'b': 131, 'r': 0, 'o': 90, 's': 41}],
         'vyshlo': 1000000, 'na_sdachi': 0, 'itogo': 0, 'click': 0, 'payme': 0, 'karta': 0, 'terminal': 0, 'daily_pay': 0,
         'expenses': [{'n': 'Вода', 'a': 25000}], 'note': ''})
-check(bot.get_active_shift(db, 7) is not None, 'sutki kapandı, Xasanbey\'in vardiyası AÇIK kaldı')
+_x_new = bot.get_active_shift(db, 7)
+check(_x_new is not None and _x_new['id'] != _x_old, 'sutki kapandı, Xasanbey\'in vardiyası kendiliğinden devam ediyor (yeni bölüm)')
+_x_prev = db.execute("SELECT * FROM shifts WHERE id=?", (_x_old,)).fetchone()
+check(_x_prev['end_time'] is not None and _x_prev['end_time'][:16] == _x_new['start_time'][:16],
+      f"bölünme aynı dakikada: {_x_prev['end_time'][:16]} → {_x_new['start_time'][:16]}")
+_x_pay = db.execute("SELECT amount FROM payments WHERE shift_id=?", (_x_old,)).fetchone()
+_x_exp = int(3 * int(_x_prev['rate'] or 0))
+check(_x_pay and _x_exp > 0 and _x_pay['amount'] == _x_exp, f"03:00'e kadarki 3 saatin maaşı kasadan ({_x_pay and _x_pay['amount']} = {_x_exp})")
 cr = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()
-check(cr['user_id'] == 7 and cr['salary_out'] == 300000 and cr['kassa'] == 700000,
-      f"rapor: kasadan maaş 300.000 düşüldü (salary_out={cr['salary_out']}, kassa={cr['kassa']})")
+check(cr['user_id'] == 7 and cr['salary_out'] == 300000 + _x_exp and cr['kassa'] == 1000000 - 300000 - _x_exp,
+      f"rapor: Suhrob 300.000 + Xasanbey {_x_exp} kasadan düşüldü (salary_out={cr['salary_out']}, kassa={cr['kassa']})")
+check(any('Смена продолжается' in (m or '') for m in SENT), 'Xasanbey\'e «смена продолжается» mesajı gitti')
 txt = bot.cash_report_group_text(db, cr)
-check('СУТОЧНЫЙ ОТЧЁТ — GLOBAL COFFEE' in txt and 'Сутки:' in txt and 'Зарплата из кассы' in txt and 'Suhrob' in txt,
+check('СУТОЧНЫЙ ОТЧЁТ — GLOBAL COFFEE' in txt and 'Сутки:' in txt and 'Зарплата из кассы' in txt and 'Suhrob' in txt and txt.count('сум</b> (') == 2,
       'grup metni: suточный başlık, 24 saatlik aralık, kasadan maaş listesi')
 check(any('СУТОЧНЫЙ ОТЧЁТ' in (m or '') for m in SENT), 'gruba gönderildi')
 r = act(7, {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [], 'vyshlo': 0, 'expenses': [], 'note': ''})
