@@ -89,4 +89,11 @@ check(s['net'] == 0 and s['hours'] == 16, f"toplam defter tutarlı ({s['net']}, 
 P = pay(7)
 sm = P.get('summary') or {}
 check(isinstance(sm, dict) and sm.get('hours') == 8, f"barista: kendi özeti yalnız Global ({sm.get('hours') if isinstance(sm, dict) else sm})")
+# İki yüzlü kart: Caffelito listesinde Global çalışanının kartı kendi franchise'ının hesabını taşır
+view('caffelito')
+c = card(1, 7)
+check(c.get('hb') == 'global' and isinstance(c.get('hx'), dict) and c['hx']['sc'] == 1 and c['hx']['h'] == 8,
+      f"Caffelito listesinde Xasanbey: ön yüz Global (hb={c.get('hb')}, hx={c.get('hx')})")
+view('global')
+check(card(1, 7).get('hb') is None, 'Global listesinde kendi franchise\'ı — tek yüz')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
