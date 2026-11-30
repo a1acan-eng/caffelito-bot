@@ -20260,6 +20260,11 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _dk = int(data.get("decade") or 0)
             except (TypeError, ValueError):
                 _dk = 0
+            # Elle alınan PDF de (bu ay için) açık ceza havuzunu owner maaşına geçirir —
+            # «Надбавка» maaş gününü beklemeden görünsün (owner 2026-11-30: «çıkmadı»).
+            if per == current_period():
+                for _o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+                    f2s_move_all(db, int(_o["user_id"]))
             try:
                 if _dk in (1, 2, 3):
                     blob = build_payroll_decade_pdf(db, per, _dk)
