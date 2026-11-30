@@ -9897,6 +9897,44 @@ def shift_cash_drop(db, sid):
         logger.warning(f"shift_cash_drop {sid}: {e}")
 
 
+def global_day_split(db, branch_id, at):
+    """GLOBAL «ЗАКРЫТЬ СУТКИ» (owner 2026-11-30): şubede açık her vardiya bu anda bölünür —
+    o ana kadarki maaş kapanır (kasadan, bu sutki raporuna girer) ve aynı kişi için vardiya
+    AYNI DAKİKADA kendiliğinden devam eder (kapatıp açmaya gerek yok). 10 dakikadan kısa
+    açık olan vardiyaya dokunulmaz. Döner: [(user_id, eski_sid, yeni_sid, tutar)]."""
+    out = []
+    if at.tzinfo is not None:
+        at = at.astimezone(TZ).replace(tzinfo=None)   # vardiya saatleri yerel ve tz'siz
+    try:
+        rows = db.execute("SELECT * FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NULL "
+                          "AND start_time IS NOT NULL ORDER BY id", (int(branch_id or 0),)).fetchall()
+    except Exception as e:
+        logger.warning(f"global_day_split rows: {e}")
+        return out
+    for r in rows:
+        uid = int(r["user_id"])
+        try:
+            st = datetime.fromisoformat(r["start_time"])
+        except Exception:
+            continue
+        if (at - st).total_seconds() < 600:
+            continue
+        try:
+            old = end_shift(db, uid, {}, r["note"] or "", custom_end=at.isoformat())
+            if not old:
+                continue
+            new = start_shift(db, uid, custom_start=at.isoformat(), branch_id=int(branch_id), note=r["note"] or "")
+            amt = db.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE shift_id=? AND kind=?",
+                             (int(old["id"]), SHIFT_PAY_KIND)).fetchone()[0]
+            log_action(db, "global_day_split", 0, "Nero", uid, display_name_for(db, uid, fallback="?"),
+                       {"branch_id": int(branch_id), "old_shift": int(old["id"]),
+                        "new_shift": int(new["id"]) if new else None, "at": at.isoformat(), "amount": int(amt or 0)})
+            out.append((uid, int(old["id"]), int(new["id"]) if new else None, int(amt or 0)))
+        except Exception as e:
+            logger.warning(f"global_day_split {uid}: {e}")
+    return out
+
+
 def shift_cash_for_report(db, branch_id):
     """Şubenin henüz kasa raporuna girmemiş «kasadan maaş» kayıtları: [(payment_id, uid, tutar)]."""
     try:
@@ -18824,6 +18862,16 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _cr_branch = acting_branch_id(db, user.id)
             # Сменный отчёт + stok uyarısı da O şubenin grubuna gitsin.
             group_id = resolve_group_id(db, user.id, context, branch_id=_cr_branch) or group_id
+            # Global sutki: açık vardiyalar şimdi bölünür — buraya kadarki maaş bu rapora girer,
+            # vardiya aynı dakikadan devam eder.
+            _day_split = global_day_split(db, _cr_branch, now) if _day_close else []
+            for _u_ds, _o_ds, _n_ds, _a_ds in _day_split:
+                try:
+                    await context.bot.send_message(
+                        _u_ds, f"🕒 Сутки закрыты в {now.strftime('%H:%M')}. Зарплата до этого момента: "
+                               f"{fmt_sum(_a_ds)} сум — из кассы.\nСмена продолжается, заново открывать не нужно.")
+                except Exception:
+                    pass
             # Her kapanışta maaşını alanlar (pay_daily): kasadan çıkan maaş kasadan düşer.
             _sal_rows = shift_cash_for_report(db, _cr_branch)
             _sal_out = sum(a for _i, _u, a in _sal_rows)
