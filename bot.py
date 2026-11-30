@@ -903,7 +903,7 @@ def get_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, from_brand TEXT, to_brand TEXT, at TEXT)""")
     # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
     for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
-                      ("salary_categories", "brand TEXT"),
+                      ("salary_categories", "brand TEXT"), ("cashreports", "day_close INTEGER DEFAULT 0"),
                       ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
@@ -9897,6 +9897,47 @@ def shift_cash_drop(db, sid):
         logger.warning(f"shift_cash_drop {sid}: {e}")
 
 
+# ── «ЗАКРЫТЬ СУТКИ» AYARI (owner 2026-11-30) ─────────────────────────────────
+# Şube başına: aç/kapa + «не раньше» saati. Saat verilmişse sutki günde BİR KEZ ve
+# yalnız o saatten sonra kapanır: son «HH:MM» anından beri kapanmadıysa izin var
+# (ör. 02:30 → 02:30'dan sonra bir kez; ertesi kapanış ertesi gün 02:30'dan sonra).
+def gday_cfg(db, bid):
+    try:
+        r = db.execute("SELECT val FROM meta WHERE k=?", (f"gday_{int(bid or 0)}",)).fetchone()
+        c = json.loads(r["val"]) if r and r["val"] else {}
+    except Exception:
+        c = {}
+    fr = str(c.get("from") or "")
+    if not re.fullmatch(r"\d{2}:\d{2}", fr):
+        fr = ""
+    return {"on": 0 if int(c.get("on", 1) or 0) == 0 else 1, "from": fr}
+
+
+def gday_state(db, bid, now=None):
+    """Sutki şu an kapatılabilir mi? {on, from, allowed, last, next}."""
+    now = now or datetime.now(TZ).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(TZ).replace(tzinfo=None)
+    c = gday_cfg(db, bid)
+    last = ""
+    try:
+        r = db.execute("SELECT created_at FROM cashreports WHERE COALESCE(branch_id,1)=? AND COALESCE(day_close,0)=1 "
+                       "ORDER BY id DESC LIMIT 1", (int(bid or 0),)).fetchone()
+        last = (r["created_at"] if r else "") or ""
+    except Exception:
+        last = ""
+    out = dict(c, allowed=bool(c["on"]), last=last[:19], next="")
+    if c["on"] and c["from"]:
+        hh, mm = int(c["from"][:2]), int(c["from"][3:])
+        b = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if now < b:
+            b -= timedelta(days=1)
+        if last and last[:19] >= b.isoformat()[:19]:
+            out["allowed"] = False
+            out["next"] = (b + timedelta(days=1)).strftime("%d.%m %H:%M")
+    return out
+
+
 def global_day_split(db, branch_id, at):
     """GLOBAL «ЗАКРЫТЬ СУТКИ» (owner 2026-11-30): şubede açık her vardiya bu anda bölünür —
     o ana kadarki maaş kapanır (kasadan, bu sutki raporuna girer) ve aynı kişi için vardiya
@@ -11524,7 +11565,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                              # Avans limiti için standart vardiya (girilmemişse otomatik tahmin)
                              "stdh": branch_std_hours(db, b["id"]),
                              "stdh_set": 1 if (b.get("std_shift_h") or 0) else 0,
-                             "brand": (b.get("brand") if b.get("brand") in BRANDS else BRAND_DEFAULT)}
+                             "brand": (b.get("brand") if b.get("brand") in BRANDS else BRAND_DEFAULT),
+                             "gday": (gday_state(db, b["id"]) if b.get("brand") == "global" else None)}
                             for b in get_branches(db, only_active=False)]
         else:
             # BARISTA'YA DA ÇALIŞMA SAATLERİ GİDER. Eskiden sadece {id, name}
@@ -11540,7 +11582,9 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                              "close": (b["close_hour"] if b["close_hour"] is not None else 3),
                              "unpaid": (b["unpaid_win"] if b["unpaid_win"] is not None else 1),
                              "pct": int(b["product_pct"] if b["product_pct"] is not None else 5),
-                             "trainee": int((b["trainee_enabled"] if "trainee_enabled" in b.keys() else 0) or 0)}
+                             "trainee": int((b["trainee_enabled"] if "trainee_enabled" in b.keys() else 0) or 0),
+                             "brand": (b.get("brand") if b.get("brand") in BRANDS else BRAND_DEFAULT),
+                             "gday": (gday_state(db, b["id"]) if b.get("brand") == "global" else None)}
                             for b in get_branches(db, only_active=True)]
     except Exception:
         branches_out = []
@@ -16810,6 +16854,29 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                        {"id": bid, "fields": {k: data.get(k) for k in ("name", "active") if data.get(k) is not None}})
             await update.message.reply_text("✅ Филиал обновлён.")
 
+        elif action == "gday_set":
+            # «Закрыть сутки» ayarı — şube başına (owner 2026-11-30).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                _gb = int(data.get("branch_id") or 0)
+            except Exception:
+                _gb = 0
+            if not get_branch(db, _gb):
+                context.result = {"ok": False, "error": "Филиал не найден."}
+                return
+            _gfr = str(data.get("from") or "").strip()[:5]
+            if _gfr and not re.fullmatch(r"\d{2}:\d{2}", _gfr):
+                context.result = {"ok": False, "error": "Время в формате ЧЧ:ММ."}
+                return
+            _gcfg = {"on": 1 if int(data.get("on", 1) or 0) else 0, "from": _gfr}
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"gday_{_gb}", json.dumps(_gcfg)))
+            db.commit()
+            log_action(db, "gday_set", user.id, user.first_name, None, None, dict(_gcfg, branch_id=_gb))
+            context.result = {"ok": True, "gday": gday_state(db, _gb)}
+
         elif action == "pay_daily_set":
             # Kişi başına: her kapanışta maaşını kasadan alır (owner 2026-11-29).
             db = get_db()
@@ -18694,6 +18761,15 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         _my_act_cr = None
                 except Exception:
                     pass
+            if _day_close and get_role(db, user.id) != "owner":
+                # Owner'ın ayarı: kapalıysa ya da saati gelmediyse sutki kapanmaz.
+                _gst = gday_state(db, _cr_bid_chk, now)
+                if not _gst["allowed"]:
+                    _gm = ("Закрытие суток выключено владельцем." if not _gst["on"] else
+                           f"Сутки уже закрыты. Следующее закрытие — после {_gst['next']}.")
+                    await update.message.reply_text("⛔ " + _gm)
+                    context.result = {"ok": False, "error": _gm}
+                    return
             if _day_close:
                 # Sutki: aynı şubede son 60 dakikada rapor varsa çift dokunuştur.
                 _dc_prev = db.execute(
@@ -18887,6 +18963,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                  cups_total, itg, clk, pay, kar, term, cashless, schitano, vsh, sdachi, kassa,
                  json.dumps(exps, ensure_ascii=False), exp_total, note, daily_pay, shift_hours, shift_start, shift_end, coffee_kg, _cr_branch,
                  _sal_out))
+            if _day_close:
+                db.execute("UPDATE cashreports SET day_close=1 WHERE id=(SELECT MAX(id) FROM cashreports WHERE user_id=?)",
+                           (user.id,))
             db.commit()
             if _sal_rows:
                 try:

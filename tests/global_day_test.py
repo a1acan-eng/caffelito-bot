@@ -93,4 +93,26 @@ check(r and r.get('ok') is False and db.execute("SELECT COUNT(*) FROM cashreport
       'aynı saatte ikinci sutki raporu reddedildi')
 # Caffelito kasa raporu başlığı değişmedi
 check('СМЕННЫЙ ОТЧЁТ — CAFFELITO' in bot.cash_report_group_text(db, dict(cr, branch_id=1)), 'Caffelito raporu eskisi gibi')
+# «Закрыть сутки» ayarı (owner 2026-11-30)
+check(db.execute("SELECT day_close FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()[0] == 1, 'sutki raporu işaretlendi')
+r = act(7, {'action': 'gday_set', 'branch_id': 3, 'on': 0})
+check(r and r.get('ok') is False, 'barista ayarı değiştiremez')
+check(act(1, {'action': 'gday_set', 'branch_id': 3, 'on': 0}).get('ok'), 'owner kapattı')
+_dc = {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [], 'vyshlo': 0, 'expenses': [], 'note': ''}
+r = act(7, _dc)
+check(r and r.get('ok') is False and 'выключено' in r.get('error', ''), f"kapalıyken sutki kapanmaz ({r})")
+_from = (now - timedelta(hours=2)).strftime('%H:%M')
+r = act(1, {'action': 'gday_set', 'branch_id': 3, 'on': 1, 'from': _from})
+check(r.get('ok') and r['gday']['allowed'] is False and r['gday']['next'], f"{_from}'dan sonra zaten kapandı → sıradaki yarın {r['gday'].get('next')}")
+r = act(7, _dc)
+check(r and r.get('ok') is False and 'Следующее закрытие' in r.get('error', ''), f"saat gelmeden ikinci kez kapanmaz ({r})")
+_from2 = (now + timedelta(hours=2)).strftime('%H:%M')
+_st = bot.gday_state(db, 3) if act(1, {'action': 'gday_set', 'branch_id': 3, 'on': 1, 'from': _from2}) else None
+check(_st and _st['from'] == _from2, 'saat kaydedildi')
+# kayıtları 2 saat geriye al: dünkü sınırdan sonra kapanmış sayılır, bugünkü sınır henüz gelmedi
+db.execute("UPDATE cashreports SET created_at=? WHERE day_close=1", ((now - timedelta(hours=1)).isoformat(),)); db.commit()
+check(bot.gday_state(db, 3)['allowed'] is False or _from2 < (now - timedelta(hours=1)).strftime('%H:%M'),
+      'bugünkü saatten önce: dünden beri kapandıysa bekler')
+check(act(1, {'action': 'gday_set', 'branch_id': 3, 'on': 1, 'from': ''}).get('ok') and bot.gday_state(db, 3)['allowed'], 'saatsiz: her zaman')
+check(bot.gday_cfg(db, 1) == {'on': 1, 'from': ''}, 'ayar yoksa varsayılan: açık, saatsiz')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
