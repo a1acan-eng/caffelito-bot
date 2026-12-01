@@ -36,13 +36,15 @@ db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('payday_auto', ?)", (jso
 db.commit()
 import calendar
 last = calendar.monthrange(now.year, now.month)[1]
-pd = now.replace(day=min(30, last), hour=12, minute=5)
+# Bugünün 10'lu dönemi (ayın başında da çalışsın): 1–10 → 10'u, 11–20 → 20'si, sonrası → 30'u.
+_k = 1 if now.day <= 10 else (2 if now.day <= 20 else 3)
+pd = now.replace(day={1: 10, 2: 20, 3: min(30, last)}[_k], hour=12, minute=5)
 tag = asyncio.run(bot.payday_run(FB(), db, pd))
 check(tag is not None, f'maaş günü PDF gönderildi ({tag})')
 check(bot.f2s_pool(db, 1)[2] == 0, 'havuz kapandı (maaşa geçti)')
 s1 = bot.calc_summary(db, 1, per)
 check(s1['adjustments'] == 546000 and bot.nadbavka_of(s1['adjustments_list']) == 546000, 'owner maaşına +546.000 (Надбавка kalemi)')
-ds = bot.decade_statement(db, 1, per, 3)
+ds = bot.decade_statement(db, 1, per, _k)
 check(ds['dec']['nad'] == 546000 and ds['dec']['adj'] == 0 and ds['due'] >= 546000, f"10'lu döküm: nad={ds['dec']['nad']} adj={ds['dec']['adj']}")
 docs = [x for x in SENT if x[0] == 'doc']
 check(docs and docs[0][1] == 1, 'PDF owner\'a gitti')
@@ -74,7 +76,7 @@ check(sorted({x[1] for x in SENT if x[0] == 'msg'}) == [1], 'kapatınca yalnız 
 db.execute("INSERT INTO fines (user_id,amount,reason,type,period,added_by,created_at) VALUES (5,70000,'x','manual',?,1,?)", (per, now.isoformat()))
 db.commit()
 check(bot.f2s_pool(db, 1)[2] == 70000, 'yeni ceza havuzda')
-act(1, {'action': 'payroll_pdf_all', 'period': per, 'decade': 3})
+act(1, {'action': 'payroll_pdf_all', 'period': per, 'decade': _k})
 check(bot.f2s_pool(db, 1)[2] == 0 and bot.nadbavka_of(bot.calc_summary(db, 1, per)['adjustments_list']) == 616000,
       'elle PDF: havuz maaşa geçti (546.000 + 70.000)')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)

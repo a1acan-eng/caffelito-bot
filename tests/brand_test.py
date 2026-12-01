@@ -32,7 +32,10 @@ for u, n, b in ((5, 'Akmal', 1), (6, 'Karina', 1), (11, 'Gulnora', 3), (12, 'Sar
     db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (?,?,'barista',1,1,?)", (u, n, b))
 now = datetime.now(bot.TZ).replace(tzinfo=None)
 for u, b in ((6, 1), (12, 3)):
-    st = now - timedelta(days=1)
+    # Bu ay içinde kalsın (ayın 1'inde «dün» geçen aya düşüp testi bozuyordu).
+    st = now - timedelta(hours=10)
+    if st.month != now.month:
+        st = now.replace(day=1, hour=0, minute=1, second=0, microsecond=0)
     db.execute("INSERT INTO shifts (user_id,hours,total,date,period,created_at,start_time,end_time,branch_id,shift_role,rate) VALUES (?,8,96000,?,?,?,?,?,?,'barista',12000)",
                (u, st.strftime('%Y-%m-%d'), st.strftime('%Y-%m'), st.isoformat(), st.isoformat(), (st + timedelta(hours=8)).isoformat(), b))
 db.commit()
