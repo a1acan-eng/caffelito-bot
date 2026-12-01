@@ -135,4 +135,12 @@ db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,star
 db.commit()
 _c = bot.end_shift(db, 21, {}, custom_end=(_r_st + timedelta(hours=11, minutes=29)).isoformat())
 check(_c['hourly_pay'] % 5000 != 0, f"Caffelito vardiyası olduğu gibi ({_c['hourly_pay']})")
+# «Расходы» franchise başına (owner 2026-12-01)
+db.execute("INSERT INTO cashreports (user_id,user_name,date,period,created_at,branch_id,expenses) VALUES (5,'x',?,?,?,1,?)",
+           (now.strftime('%Y-%m-%d'), now.strftime('%Y-%m'), now.isoformat(), json.dumps([{'n': 'Лёд', 'a': 30000}])))
+db.commit()
+_ec = bot.exp_view(db, bids=bot.brand_branch_ids(db, 'caffelito'))
+_eg = bot.exp_view(db, bids=bot.brand_branch_ids(db, 'global'))
+check(set(_ec['mtot']) == {1} and 3 not in _ec['mtot'], f"Caffelito giderleri yalnız Caffelito şubeleri ({_ec['mtot']})")
+check(3 in _eg['mtot'] and 1 not in _eg['mtot'], f"Global giderleri ayrı ({_eg['mtot']})")
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)

@@ -2653,15 +2653,19 @@ def exp_items(raw):
     return out
 
 
-def exp_view(db, days=62):
+def exp_view(db, days=62, bids=None):
     """Owner «Расходы» (owner 2026-10-07): her kapanışın masrafları günlük + bu ayın
-    kalemleri (ad bazında, büyük/küçük harf yok sayılır). Yalnız owner'a gider."""
+    kalemleri (ad bazında, büyük/küçük harf yok sayılır). Yalnız owner'a gider.
+    bids: yalnız bu şubeler (franchise — owner 2026-12-01: Global'ın giderleri
+    Caffelito toplamına karışıyordu)."""
     now = datetime.now(TZ)
     since = (now - timedelta(days=days)).strftime("%Y-%m-%d")
     m0, m1 = now.strftime("%Y-%m"), (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
     days_map, names, mtot, ptot = {}, {}, {}, {}
     for r in db.execute("SELECT id, user_id, user_name, date, branch_id, expenses FROM cashreports "
                         "WHERE date>=? ORDER BY id DESC", (since,)).fetchall():
+        if bids is not None and int(r["branch_id"] or 1) not in bids:
+            continue
         its = exp_items(r["expenses"])
         if not its:
             continue
@@ -11947,7 +11951,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             parts.append(f"exp_names={quote(json.dumps(exp_names(db), ensure_ascii=False))}")
             # «Расходы» — yalnız owner (owner 2026-10-07)
             if role == "owner":
-                parts.append(f"expv={quote(json.dumps(exp_view(db), ensure_ascii=False))}")
+                parts.append(f"expv={quote(json.dumps(exp_view(db, bids=brand_branch_ids(db, view_brand(db, user_id))), ensure_ascii=False))}")
             if role == "owner":
                 # Ekran owner'a HEP görünür; anahtar yoksa «bağlı değil» notu çıkar (naik=0).
                 parts.append("nai=1")
