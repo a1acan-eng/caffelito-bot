@@ -14844,7 +14844,11 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     "Кассу и стаканы закрывает тот, кто уходит последним. "
                     "Обновите Nero и закройте только свои часы.")
                 return
-            if _par_req and not _par_open:
+            # Global Coffee: kapanış HER ZAMAN yalnız saat — kasa/bardak günde bir kez «Закрыть сутки»
+            # ile (owner 2026-12-02: «çocuklar kapatamıyor, bardak sayımı istiyor»). Tek başına
+            # kapatan kişi «напарник kapattı, kasayı siz kapatın» diye reddedilmez.
+            _gl_light = branch_brand(db, active["branch_id"]) == "global"
+            if _par_req and not _par_open and not _gl_light:
                 await update.message.reply_text(
                     "👤 Напарник уже закрыл смену — теперь кассу и стаканы закрываете вы.\n"
                     "Обновите Nero, посчитайте стаканы и закройте смену заново.")
