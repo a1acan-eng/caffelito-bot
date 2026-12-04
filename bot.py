@@ -11472,10 +11472,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
     # → oturum şubesi → ev şubesi) baz alınır. Eski kayıtlarda branch_id NULL → 1 (C5).
     try:
         _kb = acting_branch_id(db, user_id)
-        cr = db.execute(
-            "SELECT ostalos FROM cashreports WHERE COALESCE(branch_id,1)=? "
-            "ORDER BY COALESCE(NULLIF(end_time,''), created_at) DESC, id DESC LIMIT 1",
-            (_kb,)).fetchone()
+        cr = branch_last_report(db, _kb)
         kasa_last = json.loads(cr["ostalos"]) if (cr and cr["ostalos"]) else {}
     except Exception:
         kasa_last = {}
@@ -17522,10 +17519,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             except Exception:
                 _trate = int(_tpi["rate"])
             try:
-                _tcr = db.execute(
-                    "SELECT ostalos FROM cashreports WHERE COALESCE(branch_id,1)=? "
-                    "ORDER BY COALESCE(NULLIF(end_time,''), created_at) DESC, id DESC LIMIT 1",
-                    (_tb,)).fetchone()
+                _tcr = branch_last_report(db, _tb)
                 _tkl = json.loads(_tcr["ostalos"]) if (_tcr and _tcr["ostalos"]) else {}
             except Exception:
                 _tkl = {}
@@ -19204,9 +19198,23 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # Öncelik: istemcinin gönderdiği şube → az önce kapanan vardiyanın
             # şubesi → eski davranış (acting_branch_id).
             _cr_branch = None
+            # Kapanış raporu kişinin VARDİYASININ şubesine aittir (az önce kapanan ya da açık,
+            # son 24 saat). İstemcinin şubesi ekranda seçili isimden çözülüyor ve şaşabiliyor —
+            # o zaman «Осталось» başka şubenin zincirine yazılıyor, rapor da o grubun yerine
+            # gidiyordu (owner 2026-12-04: Karina'nın saydığı bardaklar «Было»da çıkmadı).
+            if not _day_close:
+                try:
+                    _sb = _my_act_cr_pre if _my_act_cr_pre is not None else _cr_ref
+                    if _sb is not None and _sb["branch_id"]:
+                        _sb_end = _sb["end_time"]
+                        if (not _sb_end) or (datetime.now(TZ).replace(tzinfo=None)
+                                             - datetime.fromisoformat(_sb_end)) < timedelta(hours=24):
+                            _cr_branch = int(_sb["branch_id"])
+                except Exception:
+                    _cr_branch = None
             try:
                 _pb = int(data.get("branch_id") or data.get("branch") or 0)
-                if _pb and get_branch(db, _pb):
+                if not _cr_branch and _pb and get_branch(db, _pb):
                     _cr_branch = _pb
             except Exception:
                 pass
@@ -25069,6 +25077,36 @@ async def api_gmsg(request):
 
 
 CR_WATCH_SEC = 300
+
+
+def _cr_time_key(r):
+    """Raporun kapanış anı — saat dilimi biçimi ne olursa olsun Taşkent yerel saatine çevrilir.
+    end_time istemciden UTC («…Z»), devir kapanışından «+05:00», elle girişte yerel yazılıyor;
+    METİN olarak sıralanınca 5 saatlik kayma «son rapor»u yanlış seçtiriyordu."""
+    for k in ("end_time", "created_at"):
+        try:
+            v = str(r[k] or "").strip()
+        except (IndexError, KeyError):
+            v = ""
+        if not v:
+            continue
+        try:
+            d = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            if d.tzinfo is not None:
+                d = d.astimezone(TZ).replace(tzinfo=None)
+            return d
+        except Exception:
+            continue
+    return datetime.min
+
+
+def branch_last_report(db, bid):
+    """Şubenin GERÇEKTEN en son kapanan kasa raporu («Было» zinciri bunun «Осталось»undan)."""
+    rows = db.execute("SELECT * FROM cashreports WHERE COALESCE(branch_id,1)=? ORDER BY id DESC LIMIT 30",
+                      (int(bid or 1),)).fetchall()
+    if not rows:
+        return None
+    return max(rows, key=lambda r: (_cr_time_key(r), int(r["id"])))
 
 
 def _drinks_count(raw):
