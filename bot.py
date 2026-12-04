@@ -1142,6 +1142,16 @@ def get_db():
             db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('stajyer_seeded', ?)", (datetime.now(TZ).isoformat(),))
     except Exception:
         pass
+    # Bir kez (2026-12-04): asistan yuvasındaki kategorilerde «Сдаёт кассу» artık GERÇEKTEN
+    # «her zaman kasayı kapatır» demek. Eskiden asistan yuvası bu anahtarı yok sayıyordu; bugünkü
+    # davranış bozulmasın diye açık kalmış olanlar kapatılır (ekranda da kapalı görünür).
+    try:
+        if not db.execute("SELECT 1 FROM meta WHERE k='asst_kasa_mig'").fetchone():
+            db.execute("UPDATE salary_categories SET does_kasa=0 "
+                       "WHERE COALESCE(slot_role,'barista')='assistant' AND COALESCE(does_kasa,1)=1")
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES ('asst_kasa_mig', ?)", (datetime.now(TZ).isoformat(),))
+    except Exception:
+        pass
     # Bir kez: daha önce tohumlanan «Стажёр» kategorisini assistant slotuna işaretle
     # (kolon yeni eklendi; owner sonradan istediği kategoriyi işaretleyebilir).
     try:
@@ -5073,6 +5083,42 @@ def closer_is_assistant(db, user_id, branch_id=None, shift_row=None):
     except (IndexError, KeyError, TypeError):
         pass
     return False
+
+
+ASST_PARTNER_MIN = 60
+
+
+def asst_kasa_closer(db, user_id, branch_id=None, shift_row=None, at=None):
+    """Asistan/stajyer kategorisindeki kişi BU kapanışta kasayı + bardakları kapatır mı
+    (owner 2026-12-04, Karina: «kategori ayarı neyse her yerde o geçerli»).
+
+    • Kategoride «Сдаёт кассу» AÇIK (asistan yuvası + does_kasa=1) → her zaman kapatır.
+    • Kapalıysa yalnız TEK BAŞINAYSA kapatır: şubede, kapanıştan en az ASST_PARTNER_MIN
+      dakika önce açılmış başka AÇIK vardiya yoksa. Devir için az önce gelen сменщик
+      (Xuseyin 17:20, Karina 17:18'de çıkıyordu) напарник sayılmaz — bütün gün tek başına
+      çalışan stajyerin bardakları düşmesin."""
+    try:
+        pi = barista_pay_info(db, int(user_id), branch_id=branch_id)
+        if (pi.get("slot_role") or "barista") == "assistant" and int(pi.get("does_kasa", 1) or 0) == 1:
+            return True
+        bid = branch_id
+        if not bid and shift_row is not None:
+            try:
+                bid = shift_row["branch_id"]
+            except (IndexError, KeyError, TypeError):
+                bid = None
+        bid = int(bid or 0) or user_branch_id(db, int(user_id))
+        at = at or datetime.now(TZ).replace(tzinfo=None)
+        if getattr(at, "tzinfo", None) is not None:
+            at = at.astimezone(TZ).replace(tzinfo=None)
+        lim = (at - timedelta(minutes=ASST_PARTNER_MIN)).isoformat()
+        r = db.execute("SELECT 1 FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NULL "
+                       "AND start_time IS NOT NULL AND user_id!=? AND substr(start_time,1,19)<=? LIMIT 1",
+                       (int(bid or 1), int(user_id), lim[:19])).fetchone()
+        return r is None
+    except Exception as e:
+        logger.warning(f"asst_kasa_closer {user_id}: {e}")
+        return False
 
 
 def cps_adj_find(db, user_id, period, kind):
@@ -9663,6 +9709,15 @@ def _par_mate_names(db, user_id):
         return []
 
 
+def _asst_kasa_now(db, user_id):
+    """Nero: açık vardiyası olan asistan/stajyer ŞU AN kapatsa kasayı o mu kapatır (1/0)."""
+    try:
+        a = get_active_shift(db, int(user_id))
+        return 1 if (a and asst_kasa_closer(db, int(user_id), a["branch_id"], a)) else 0
+    except Exception:
+        return 0
+
+
 def par_light_rows(db, shift_row, end_dt):
     """Son kapanışla bonusu paylaşacak, önce çıkmış «hafif» kapanışlar: aynı şube,
     par_light=1, henüz paylaştırılmamış, saatleri bu vardiyayla örtüşen."""
@@ -11831,6 +11886,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"slots={quote(json.dumps(slots_out, ensure_ascii=False))}",
         f"on_now={quote(json.dumps(on_now_rows(db, user_id), ensure_ascii=False))}",
         f"par_mate={quote(json.dumps(_par_mate_names(db, user_id), ensure_ascii=False))}",
+        f"asst_kasa={_asst_kasa_now(db, user_id)}",
         f"xfers={quote(json.dumps(xfer_rows(db, user_id, role), ensure_ascii=False))}",
         f"night_cfg={quote(json.dumps(night_cfg(db) if role == 'owner' else {}, ensure_ascii=False))}",
         f"payday={quote(json.dumps(payday_cfg(db) if role == 'owner' else {}, ensure_ascii=False))}",
@@ -15066,6 +15122,16 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         branch_id=(sh["branch_id"] or acting_branch_id(db, user.id)))
                     _is_asst = (int(_closer.get("does_kasa", 1) or 0) == 0
                                 or (_closer.get("slot_role") or "barista") == "assistant")
+                    # Kasayı kendisi kapatan stajyer (tek başına / «Сдаёт кассу») — bardaklar
+                    # gruba yazılır; bonus satırı kategoride bardak bonusu açıksa.
+                    _asst_kasa = False
+                    if _is_asst and cups > 0:
+                        try:
+                            _asst_kasa = asst_kasa_closer(db, user.id, sh["branch_id"], sh, at=end_dt)
+                        except Exception:
+                            _asst_kasa = False
+                    if _asst_kasa:
+                        _is_asst = False
                     gtext = (f"🔴 <b>{esc_html(shown)}</b> закрыл(а) смену\n"
                              f"━━━━━━━━━━━━━━━━━━━━\n"
                              f"⏰ {start_dt.strftime('%H:%M')} → {end_dt.strftime('%H:%M')}  ({fmt_hm(hours)})")
@@ -15088,7 +15154,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         gtext += f"\n🥤 Напитки: <b>{cups}</b> шт"
                         if sweets:
                             gtext += f"\n🍰 Десерты: <b>{sweets}</b> шт"
-                        gtext += f"\n💰 Продажи: <b>{fmt_sum(sales_bonus)} сум</b>"
+                        if not (_asst_kasa and int(_closer.get("use_kpi") or 0)):
+                            gtext += f"\n💰 Продажи: <b>{fmt_sum(sales_bonus)} сум</b>"
                         if _par_split:
                             gtext += ("\n👥 Бонус поровну: " + esc_html(", ".join(
                                 f"{display_name_for(db, int(r['user_id']), fallback='?')} — {fmt_sum(int(r['b'] or 0))}"
@@ -17468,7 +17535,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 "start": _ta["start_time"], "bid": _tb,
                 "branch": (get_branch(db, _tb) or {}).get("name", ""),
                 "rate": _trate,
-                "asst": 1 if closer_is_assistant(db, _ti, _tb, _ta) else 0,
+                "asst": 1 if (closer_is_assistant(db, _ti, _tb, _ta)
+                              and not asst_kasa_closer(db, _ti, _tb, _ta)) else 0,
                 "intern": 1 if par_is_intern(db, _ti, _tb, _ta) else 0,
                 "mates": par_partner_names(db, _tpar),
                 "kasa_last": _tkl,
@@ -17563,7 +17631,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                               f"━━━━━━━━━━━━━━━━━━━━\n"
                               f"⏰ {_gst.strftime('%H:%M')} → {_get.strftime('%H:%M')}  "
                               f"({fmt_hm(sh['hours'] or 0)})\n"
-                              f"👤 Закрыто владельцем")
+                              + (f"🥤 Напитки: <b>{sum(_fe_drk.values())}</b> шт\n" if sum(_fe_drk.values()) else "")
+                              + f"👤 Закрыто владельцем")
                     _gm = await context.bot.send_message(chat_id=int(_gid), text=_gtext, parse_mode="HTML")
                     sent_msg_tag(db, _gm, "shift_end", sh["id"])
             except Exception as e:
@@ -18857,15 +18926,21 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # kapanışta kasa/bardak adımı yoktu → owner kategoriyi barista yapmak zorunda kaldı
             # ve bütün vardiya barista ставкаsıyla ödendi). Şubede başka AÇIK vardiya yoksa
             # kasayı ve bardakları o kapatır; ставка/rol değişmez, bardak bonusu almaz.
+            # Kategori ayarı her şeyi belirler (owner 2026-12-04): «Сдаёт кассу» açıksa her zaman;
+            # kapalıysa tek başınaysa (az önce gelen сменщик sayılmaz). Bardak bonusu kategoride
+            # «Бонус за стаканы» kapalıysa (use_kpi) kasadan alınmaz; açıksa vardiyanın bonusu kadar.
             if _cr_asst and _cr_ref is not None:
                 try:
-                    _solo_other = db.execute(
-                        "SELECT 1 FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NULL "
-                        "AND start_time IS NOT NULL AND user_id!=? LIMIT 1",
-                        (int(_cr_bid or 1), user.id)).fetchone()
-                    if not _solo_other:
+                    _cr_at = None
+                    try:
+                        if _cr_ref["end_time"]:
+                            _cr_at = datetime.fromisoformat(_cr_ref["end_time"])
+                    except Exception:
+                        _cr_at = None
+                    if asst_kasa_closer(db, user.id, _cr_bid, _cr_ref, at=_cr_at):
                         _cr_asst = False
-                        data["daily_pay"] = 0
+                        if int(_cr_pi.get("use_kpi") or 0):
+                            data["daily_pay"] = 0
                 except Exception as _e_solo:
                     logger.warning(f"intern solo kasa: {_e_solo}")
             # Paralel: önce çıkan barista kasa raporu VERMEZ (kasayı son çıkan kapatır).
@@ -18926,8 +19001,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                             _ac_en = datetime.fromisoformat(_cr_autoclosed["end_time"])
                             _ac_nm = display_name_for(db, user.id, fallback=user.first_name or "?")
                             _ac_pi = barista_pay_info(db, user.id, branch_id=_cr_autoclosed["branch_id"])
-                            _ac_asst = (int(_ac_pi.get("does_kasa", 1) or 0) == 0
-                                        or (_ac_pi.get("slot_role") or "barista") == "assistant")
+                            _ac_asst = _cr_asst
                             _ac_txt = (f"🔴 <b>{_esc_ac(_ac_nm)}</b> закрыл(а) смену\n"
                                        f"━━━━━━━━━━━━━━━━━━━━\n"
                                        f"⏰ {_ac_st.strftime('%H:%M')} → {_ac_en.strftime('%H:%M')}  "
@@ -24997,6 +25071,15 @@ async def api_gmsg(request):
 CR_WATCH_SEC = 300
 
 
+def _drinks_count(raw):
+    """shifts.drinks JSON'undaki toplam bardak (bozuksa 0)."""
+    try:
+        d = json.loads(raw or "{}")
+        return sum(int(v or 0) for v in d.values()) if isinstance(d, dict) else 0
+    except Exception:
+        return 0
+
+
 async def cash_report_watch(bot_obj, uid, delay=None):
     """GÜVENLİK AĞI (owner 2026-11-09, canlı: Сухроб 01:16 kapattı, kasa raporu sunucuya hiç
     gelmedi — grupta yalnız «закрыл(а) смену»). Kapanıştan `delay` sn sonra bu vardiyanın
@@ -25010,10 +25093,10 @@ async def cash_report_watch(bot_obj, uid, delay=None):
             return
         if "par_light" in sh.keys() and int(sh["par_light"] or 0) == 1:
             return
-        if (sh["shift_role"] if "shift_role" in sh.keys() else "barista") == "assistant":
-            return
         pi = barista_pay_info(db, int(uid), branch_id=sh["branch_id"])
-        if int(pi.get("does_kasa", 1) or 0) == 0 or (pi.get("slot_role") or "barista") == "assistant":
+        if (((sh["shift_role"] if "shift_role" in sh.keys() else "barista") == "assistant"
+                or int(pi.get("does_kasa", 1) or 0) == 0 or (pi.get("slot_role") or "barista") == "assistant")
+                and not _drinks_count(sh["drinks"])):
             return
         if db.execute("SELECT 1 FROM cashreports WHERE user_id=? AND created_at>=?",
                       (int(uid), str(sh["start_time"])[:19])).fetchone():
