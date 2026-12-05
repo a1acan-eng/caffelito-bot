@@ -57,4 +57,21 @@ check('новым сообщением' in REPLIES[-2] or any('новым соо
 n1 = db.execute("SELECT COUNT(*) FROM cashreports").fetchone()[0]
 act(1, {'action': 'cash_report_add', 'shift_id': sh['id'], 'cups': [], 'drinks': {}, 'expenses': [], 'daily_pay': 0, 'note': ''})
 check(db.execute("SELECT COUNT(*) FROM cashreports").fetchone()[0] == n1, 'ikinci rapor reddedildi')
+# Eski hatadan kalan İKİNCİ rapor (sonradan girilmiş) asıl raporla birleşir
+dup = db.execute("INSERT INTO cashreports (user_id,user_name,created_at,start_time,end_time,bylo,restock,ostalos,sold,cups_total,expenses,expenses_total,note,branch_id) "
+                 "VALUES (6,'Karina',?,?,?,?,?,?,?,130,?,146000,'',1)",
+                 (now.isoformat(), sh['start_time'], sh['end_time'], json.dumps({'Стакан 400': 100}), json.dumps({}), json.dumps({'Стакан 400': 0}),
+                  json.dumps({'Стакан 400': 130}), json.dumps([{'n': 'Узкабель', 'a': 136000}, {'n': 'В долг · Азиз', 'a': 10000}]))).lastrowid
+db.execute("INSERT INTO guests (name,branch_id) VALUES ('Азиз',1)")
+db.execute("INSERT INTO guest_tx (guest_id,branch_id,kind,amount,report_id,at) VALUES (1,1,'debt',10000,?,?)", (dup, now.isoformat()))
+bot.log_action(db, 'cash_report_add', 1, 'Owner', 6, 'Karina', {'shift_id': sh['id']})
+BROKEN['edit'] = False; EDITS.clear()
+res = bot.dup_report_merge(db)
+o = db.execute("SELECT * FROM cashreports WHERE id=?", (rep['id'],)).fetchone()
+check(res and res[0][0] == rep['id'] and o['cups_total'] == 130 and o['expenses_total'] == 146000, 'asıl rapor owner\'ın girdiği değerleri aldı')
+check(db.execute("SELECT COUNT(*) FROM cashreports WHERE id=?", (dup,)).fetchone()[0] == 0, 'ikinci rapor silindi')
+check(db.execute("SELECT report_id FROM guest_tx").fetchone()[0] == rep['id'], 'borç kaydı asıl rapora bağlandı')
+asyncio.run(bot.gmsg_sync_cash_report(FB(), db, rep['id']))
+check(any('ИТОГО ПРОДАНО:  130' in t and 'Азиз' in t for _m, t in EDITS), 'grup mesajı 130 + borçla yeniden yazıldı')
+check(bot.dup_report_merge(db) == [], 'ikinci çalıştırmada bir şey yapmaz')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
