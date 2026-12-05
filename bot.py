@@ -19537,6 +19537,14 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             _exists = db.execute(
                 "SELECT id FROM cashreports WHERE user_id=? AND start_time=? LIMIT 1",
                 (sh["user_id"], sh["start_time"])).fetchone()
+            if not _exists:
+                # Başlangıç biçimi farklı (UTC «Z») raporlar da sayılır — ikinci rapor zinciri bozar.
+                for _xr in db.execute("SELECT id, user_id, start_time, created_at FROM cashreports "
+                                      "WHERE user_id=? ORDER BY id DESC LIMIT 60", (sh["user_id"],)).fetchall():
+                    _xs = report_shift(db, _xr)
+                    if _xs is not None and int(_xs["id"]) == int(sh["id"]):
+                        _exists = _xr
+                        break
             if _exists:
                 await update.message.reply_text("ℹ️ По этой смене отчёт уже есть — исправьте его.")
                 return
@@ -20466,9 +20474,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # (68) ve дневной бонус eski tutarda kaliyordu. Istemci `drinks` (id→adet)
             # yollar (kapanis/sonradan-girme ile ayni sozlesme); yoksa (eski istemci)
             # shift'e dokunulmaz. Bonus sistemi vardiyanin SNAPSHOT kategorisinden.
-            _edit_sh = db.execute(
-                "SELECT * FROM shifts WHERE user_id=? AND start_time=? AND end_time IS NOT NULL "
-                "ORDER BY id DESC LIMIT 1", (rep["user_id"], rep["start_time"])).fetchone()
+            _edit_sh = report_shift(db, rep)
             _drk_in = data.get("drinks")
             _recomp_bonus = None
             _recomp_drinks = None
@@ -20598,11 +20604,35 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _gfx = await gmsg_sync_cash_report(context.bot, db, rid)
             except Exception as _e_gx:
                 logger.warning(f"cash_report_edit group sync {rid}: {_e_gx}")
+            # YEDEK (owner 2026-12-05: «gruptaki düzelmedi»): eski mesaj bulunamaz / düzenlenemezse
+            # son 3 günün raporu için düzeltilmiş rapor gruba YENİ mesaj olarak gider.
+            if not _gfx:
+                try:
+                    _ca = _iso_local(rep["created_at"])
+                    if _ca and (now.replace(tzinfo=None) - _ca) < timedelta(days=3):
+                        _rep2 = db.execute("SELECT * FROM cashreports WHERE id=?", (rid,)).fetchone()
+                        _gid2 = resolve_group_id(db, rep["user_id"], context,
+                                                 branch_id=(rep["branch_id"] or 1))
+                        if _gid2 and _rep2:
+                            _m2 = await context.bot.send_message(
+                                chat_id=int(_gid2), parse_mode="HTML",
+                                text="✏️ <b>ИСПРАВЛЕНО</b>\n" + cash_report_group_text(db, _rep2))
+                            sent_msg_tag(db, _m2, "cash_report", rid)
+                            _gfx = -1
+                except Exception as _e_gx2:
+                    logger.warning(f"cash_report_edit group resend {rid}: {_e_gx2}")
+            if _recomp_drinks is not None and _edit_sh:
+                try:
+                    await gmsg_sync_shift_cups(context.bot, db, _edit_sh["id"], sum(_recomp_drinks.values()))
+                except Exception as _e_sc:
+                    logger.warning(f"cash_report_edit shift cups {rid}: {_e_sc}")
             await update.message.reply_text(
                 f"✏️ Отчёт исправлен — *{rep['user_name'] or '?'}* · {_rd}\n"
                 f"Изменено: {_what}\n"
                 f"🥤 Продано: {cups_total} шт · 💸 Расходы: {fmt_sum(exp_total)} сум\n"
-                + ("📝 Сообщение в группе тоже исправлено\n" if _gfx else "")
+                + ("📝 Сообщение в группе тоже исправлено\n" if _gfx > 0 else
+                   "📝 Исправленный отчёт отправлен в группу новым сообщением\n" if _gfx < 0 else
+                   "⚠️ Сообщение в группе не найдено — не исправлено\n")
                 + "_Прежние значения сохранены в истории отчёта._",
                 parse_mode="Markdown")
             await refresh_webapp_keyboard(update, context, db, user, "🔄 Отчёт обновлён 👇")
@@ -24724,6 +24754,85 @@ async def gmsg_sync_shift(bot, db, sid, old_st, old_en, old_h, new_st, new_en, n
     if n:
         db.commit()
     return n
+
+
+async def gmsg_sync_shift_cups(bot, db, sid, cups):
+    """Rapor düzeltilip vardiyanın bardakları değişince «закрыл(а) смену» mesajındaki
+    «🥤 Напитки: N шт» da düzelir (owner 2026-12-05: raporda 529 kaldı)."""
+    n = 0
+    for r in db.execute("SELECT * FROM sent_msgs WHERE kind='shift_end' AND shift_id=?", (int(sid),)).fetchall():
+        old = r["text"] or ""
+        new = re.sub(r"(🥤 Напитки: )\d+( шт)", lambda m: f"{m.group(1)}{int(cups)}{m.group(2)}", old, count=1)
+        if new == old:
+            continue
+        try:
+            ents = json.loads(r["ents"] or "[]")
+        except Exception:
+            ents = []
+        try:
+            _html, _nents = gmsg_render(old, new, ents)
+            await bot.edit_message_text(chat_id=int(r["chat_id"]), message_id=int(r["message_id"]),
+                                        text=_html, parse_mode="HTML")
+        except Exception as _e:
+            if "not modified" not in str(_e).lower():
+                logger.warning(f"gmsg_sync_shift_cups {sid}: {_e}")
+                continue
+            _nents = ents
+        db.execute("UPDATE sent_msgs SET text=?, ents=?, edited_at=?, edited_by=? WHERE id=?",
+                   (new, json.dumps(_nents, ensure_ascii=False), datetime.now(TZ).isoformat(),
+                    "Nero · правка отчёта", int(r["id"])))
+        n += 1
+    if n:
+        db.commit()
+    return n
+
+
+def _iso_local(v):
+    """Her biçimdeki ISO zamanı («…Z», «+05:00», yerel) Taşkent yerel naive datetime'a çevirir."""
+    try:
+        d = datetime.fromisoformat(str(v or "").strip().replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(TZ).replace(tzinfo=None)
+    return d
+
+
+def report_shift(db, rep):
+    """Kasa raporunun VARDİYASI. Eskiden start_time METİN olarak birebir aranıyordu; rapordaki
+    istemcinin UTC «…Z» dizesi, vardiyadaki yerel dize → hiç tutmuyordu ve düzeltmede vardiyanın
+    bardakları/bonusu yeniden hesaplanmıyordu. Önce birebir, sonra ±5 dk başlangıç, sonra
+    kapanışı raporun yazılışına (≤3 saat) en yakın vardiya."""
+    try:
+        r = db.execute("SELECT * FROM shifts WHERE user_id=? AND start_time=? AND end_time IS NOT NULL "
+                       "ORDER BY id DESC LIMIT 1", (rep["user_id"], rep["start_time"])).fetchone()
+        if r:
+            return r
+        rows = db.execute("SELECT * FROM shifts WHERE user_id=? AND end_time IS NOT NULL ORDER BY id DESC LIMIT 60",
+                          (rep["user_id"],)).fetchall()
+        st = _iso_local(rep["start_time"])
+        if st:
+            best = None
+            for s in rows:
+                d = _iso_local(s["start_time"])
+                if d and abs((d - st).total_seconds()) <= 300:
+                    if best is None or abs((d - st).total_seconds()) < abs((_iso_local(best["start_time"]) - st).total_seconds()):
+                        best = s
+            if best:
+                return best
+        ca = _iso_local(rep["created_at"])
+        if ca:
+            best, bd = None, 3 * 3600
+            for s in rows:
+                e = _iso_local(s["end_time"])
+                if e:
+                    dd = abs((ca - e).total_seconds())
+                    if dd <= bd:
+                        best, bd = s, dd
+            return best
+    except Exception as e:
+        logger.warning(f"report_shift: {e}")
+    return None
 
 
 def cash_report_group_text(db, rep):
