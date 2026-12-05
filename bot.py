@@ -2601,6 +2601,35 @@ def gdebt_add_tx(db, guest_id, kind, amount, branch_id, by_id, by_name, note="",
 GDEBT_SAFE_MAX = 100_000_000      # tek kayıt üst sınırı (yanlış sıfır eklemeye karşı)
 
 
+def gdebt_report_prepare(db, items, branch_id, by_id, by_name):
+    """Owner'ın raporu düzeltirken / sonradan girerken eklediği misafir kayıtları (owner 2026-12-05).
+    Misafiri bulur ya da açar; «Свой» ise borç → free. Döner: [(guest_id, kind, amount, name)]."""
+    out = []
+    for q in (items or [])[:30]:
+        if not isinstance(q, dict) or q.get("k") not in ("debt", "pay", "dep"):
+            continue
+        a = _norm_amt(q.get("a", 0))
+        if not a or a <= 0 or a > GDEBT_SAFE_MAX:
+            continue
+        gid = gdebt_guest_get_or_create(db, q.get("g"), q.get("n"), branch_id, by_id, by_name)
+        if not gid:
+            continue
+        nm = (db.execute("SELECT name FROM guests WHERE id=?", (gid,)).fetchone() or {"name": "?"})["name"]
+        out.append((gid, gdebt_kind_for(db, gid, q["k"]), a, nm))
+    return out
+
+
+def gdebt_report_expenses(prepared):
+    """Borç / «Свои» kasadan para çıkmadan verilen içecek → kapanıştaki gibi masraf satırı."""
+    return [{"n": ("Свои · " if k == "free" else "В долг · ") + (n or "?"), "a": a}
+            for _g, k, a, n in prepared if k in ("debt", "free")]
+
+
+def gdebt_report_commit(db, prepared, branch_id, report_id, by_id, by_name):
+    for gid, k, a, _n in prepared:
+        gdebt_add_tx(db, gid, k, a, branch_id, by_id, by_name, "исправление отчёта", report_id)
+
+
 def gdebt_shift_rows(db, user_id, shift_id):
     """Kişinin O VARDİYADA сейфe yazdığı kayıtlar — yalnız kendi kayıtları (ad, tür, tutar)."""
     if not shift_id:
@@ -19533,6 +19562,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                      or ("Прочее" if _norm_amt(_e.get("a", 0)) else "")), "a": _norm_amt(_e.get("a", 0))}
                     for _e in (data.get("expenses") or []) if isinstance(_e, dict)]
             exps = [_e for _e in exps if _e["n"] or _e["a"]]
+            _ga_bid = sh["branch_id"] if sh["branch_id"] else 1
+            _ga_prep = gdebt_report_prepare(db, data.get("gdebts"), _ga_bid, user.id, shown)
+            exps += gdebt_report_expenses(_ga_prep)
             exp_total = sum(int(_e.get("a", 0) or 0) for _e in exps)
             note = (data.get("note") or "").strip()
             cashless = clk + pay + kar + term
@@ -19587,6 +19619,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                  cups_total, itg, clk, pay, kar, term, cashless, schitano, vsh, sdachi, kassa,
                  json.dumps(exps, ensure_ascii=False), exp_total, note, daily_pay,
                  sh["hours"], sh["start_time"], sh["end_time"], 0, _cr_bid))
+            if _ga_prep:
+                _ga_rid = db.execute("SELECT MAX(id) FROM cashreports").fetchone()[0]
+                gdebt_report_commit(db, _ga_prep, _cr_bid, _ga_rid, user.id, shown)
             db.execute("UPDATE shifts SET drinks=?, bonus=?, total=? WHERE id=?",
                        (json.dumps(drinks, ensure_ascii=False), new_bonus, new_total, sid))
             db.commit()
@@ -20464,6 +20499,10 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 new_exps = [_e for _e in new_exps if _e["n"] or _e["a"]]
             else:
                 new_exps = old_exps
+            _ge_bid = rep["branch_id"] if rep["branch_id"] else 1
+            _ge_prep = gdebt_report_prepare(db, data.get("gdebts"), _ge_bid, user.id, shown)
+            if _ge_prep:
+                new_exps = list(new_exps) + gdebt_report_expenses(_ge_prep)
             new_note = data.get("note")
             new_note = old_note if new_note is None else str(new_note).strip()
             # «Дневной бонус» (kasadan çıkan bardak parası) — TEK düzenlenebilir PARA
@@ -20516,9 +20555,13 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _old_bonus = int(_edit_sh["bonus"] or 0)
                 if _recomp_bonus != _old_bonus:
                     ch["bonus"] = [_old_bonus, _recomp_bonus]
+            if _ge_prep:
+                ch["gdebts"] = [[], [{"k": k, "n": n, "a": a} for _g, k, a, n in _ge_prep]]
             if not ch:
                 await update.message.reply_text("ℹ️ Изменений нет.")
                 return
+            if _ge_prep:
+                gdebt_report_commit(db, _ge_prep, _ge_bid, rid, user.id, shown)
             hist = _cr_j(rep["edits"] if "edits" in _rk else None, [])
             hist.append({"at": now.isoformat(), "by": user.id, "by_name": shown, "ch": ch})
             db.execute(
@@ -20543,7 +20586,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                        {"report_id": rid, "changes": ch})
             _lbl = {"bylo": "было", "restock": "завоз", "ostalos": "осталось",
                     "sold": "продано", "expenses": "расходы", "note": "заметка",
-                    "daily_pay": "дневной бонус", "kassa": "касса", "bonus": "бонус за стаканы"}
+                    "daily_pay": "дневной бонус", "kassa": "касса", "bonus": "бонус за стаканы",
+                    "gdebts": "долги гостей"}
             _what = " · ".join(_lbl.get(k, k) for k in ch)
             try:
                 _rd = datetime.fromisoformat(rep["created_at"]).strftime("%d.%m %H:%M")
