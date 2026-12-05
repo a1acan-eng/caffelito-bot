@@ -24132,9 +24132,78 @@ async def scheduled_orders_loop(app):
         await asyncio.sleep(60)
 
 
+def dup_report_merge(db, days=7):
+    """Aynı vardiyaya «Внести отчёт» ile girilmiş İKİNCİ raporu asıl raporla birleştirir
+    (owner 2026-12-05: Karina'nın raporu vardiyayla eşleşmediği için owner yeni rapor girdi;
+    Nero 130 gösterdi, grupta asıl 529'luk rapor düzeltilmeden kaldı). Owner'ın girdiği
+    bardaklar / masraflar / not asıl rapora yazılır (geçmişe kaydedilir), misafir kayıtları
+    asıl rapora bağlanır, ikinci rapor silinir. Para alanları (вышло, касса, бонус) asıldan
+    kalır. Döner: grupta düzeltilecek asıl rapor id'leri."""
+    out = []
+    since = (datetime.now(TZ) - timedelta(days=days)).isoformat()
+    for lg in db.execute("SELECT details FROM logs WHERE action='cash_report_add' AND created_at>=?",
+                         (since,)).fetchall():
+        try:
+            sid = int(json.loads(lg["details"] or "{}").get("shift_id") or 0)
+            sh = db.execute("SELECT * FROM shifts WHERE id=?", (sid,)).fetchone() if sid else None
+            if not sh:
+                continue
+            added = db.execute("SELECT * FROM cashreports WHERE user_id=? AND start_time=? ORDER BY id DESC LIMIT 1",
+                               (sh["user_id"], sh["start_time"])).fetchone()
+            if not added:
+                continue
+            orig = None
+            for r in db.execute("SELECT * FROM cashreports WHERE user_id=? AND id<? ORDER BY id",
+                                (sh["user_id"], int(added["id"]))).fetchall():
+                rs = report_shift(db, r)
+                if rs is not None and int(rs["id"]) == sid:
+                    orig = r
+                    break
+            if orig is None:
+                continue
+            ch = {}
+            for k in ("bylo", "restock", "ostalos", "sold", "expenses", "note"):
+                if (orig[k] or "") != (added[k] or ""):
+                    ch[k] = [orig[k], added[k]]
+            try:
+                hist = json.loads(orig["edits"] or "[]") if "edits" in orig.keys() else []
+                hist = hist if isinstance(hist, list) else []
+            except Exception:
+                hist = []
+            hist.append({"at": datetime.now(TZ).isoformat(), "by": 0, "by_name": "Nero · объединение с внесённым отчётом",
+                         "ch": {k: [json.loads(v[0] or "null") if k != "note" else v[0],
+                                    json.loads(v[1] or "null") if k != "note" else v[1]] for k, v in ch.items()}})
+            db.execute("UPDATE cashreports SET bylo=?,restock=?,ostalos=?,sold=?,cups_total=?,expenses=?,"
+                       "expenses_total=?,note=?,edits=?,edited_at=?,edited_by_name=? WHERE id=?",
+                       (added["bylo"], added["restock"], added["ostalos"], added["sold"], added["cups_total"],
+                        added["expenses"], added["expenses_total"], added["note"] or orig["note"],
+                        json.dumps(hist, ensure_ascii=False), datetime.now(TZ).isoformat(),
+                        "Nero · объединение", int(orig["id"])))
+            db.execute("UPDATE guest_tx SET report_id=? WHERE report_id=?", (int(orig["id"]), int(added["id"])))
+            db.execute("DELETE FROM cashreports WHERE id=?", (int(added["id"]),))
+            db.commit()
+            log_action(db, "cash_report_merge", 0, "system", sh["user_id"], orig["user_name"] or "",
+                       {"kept": int(orig["id"]), "removed": int(added["id"]), "shift_id": sid})
+            out.append((int(orig["id"]), sid, int(added["cups_total"] or 0)))
+        except Exception as e:
+            logger.warning(f"dup_report_merge: {e}")
+    return out
+
+
 async def setup_commands(app):
     """Default komut listesi — barista minimali. Owner'lar per-chat override alır."""
     await app.bot.set_my_commands(BARISTA_COMMANDS, scope=BotCommandScopeDefault())
+    # Yinelenen (sonradan girilmiş) raporları asıl raporla birleştir + grup mesajını düzelt.
+    try:
+        _dbm = get_db()
+        for _rid, _sid, _cups in dup_report_merge(_dbm):
+            try:
+                await gmsg_sync_cash_report(app.bot, _dbm, _rid)
+                await gmsg_sync_shift_cups(app.bot, _dbm, _sid, _cups)
+            except Exception as _e_ms:
+                logger.warning(f"dup merge sync {_rid}: {_e_ms}")
+    except Exception as _e_dm:
+        logger.warning(f"dup_report_merge: {_e_dm}")
     # Devir 1 saat → 30 dk (owner 2026-11-15): tek seferlik; owner'a ne değiştiğini yaz.
     try:
         _db0 = get_db()
