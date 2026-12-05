@@ -20634,23 +20634,6 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _gfx = await gmsg_sync_cash_report(context.bot, db, rid)
             except Exception as _e_gx:
                 logger.warning(f"cash_report_edit group sync {rid}: {_e_gx}")
-            # YEDEK (owner 2026-12-05: «gruptaki düzelmedi»): eski mesaj bulunamaz / düzenlenemezse
-            # son 3 günün raporu için düzeltilmiş rapor gruba YENİ mesaj olarak gider.
-            if not _gfx:
-                try:
-                    _ca = _iso_local(rep["created_at"])
-                    if _ca and (now.replace(tzinfo=None) - _ca) < timedelta(days=3):
-                        _rep2 = db.execute("SELECT * FROM cashreports WHERE id=?", (rid,)).fetchone()
-                        _gid2 = resolve_group_id(db, rep["user_id"], context,
-                                                 branch_id=(rep["branch_id"] or 1))
-                        if _gid2 and _rep2:
-                            _m2 = await context.bot.send_message(
-                                chat_id=int(_gid2), parse_mode="HTML",
-                                text="✏️ <b>ИСПРАВЛЕНО</b>\n" + cash_report_group_text(db, _rep2))
-                            sent_msg_tag(db, _m2, "cash_report", rid)
-                            _gfx = -1
-                except Exception as _e_gx2:
-                    logger.warning(f"cash_report_edit group resend {rid}: {_e_gx2}")
             if _recomp_drinks is not None and _edit_sh:
                 try:
                     await gmsg_sync_shift_cups(context.bot, db, _edit_sh["id"], sum(_recomp_drinks.values()))
@@ -20661,8 +20644,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 f"Изменено: {_what}\n"
                 f"🥤 Продано: {cups_total} шт · 💸 Расходы: {fmt_sum(exp_total)} сум\n"
                 + ("📝 Сообщение в группе тоже исправлено\n" if _gfx > 0 else
-                   "📝 Исправленный отчёт отправлен в группу новым сообщением\n" if _gfx < 0 else
-                   "⚠️ Сообщение в группе не найдено — не исправлено\n")
+                   ("⚠️ Сообщение в группе НЕ исправлено: "
+                    + md_safe(GMSG_LAST_ERR.get(int(rid), "неизвестная ошибка")) + "\n"))
                 + "_Прежние значения сохранены в истории отчёта._",
                 parse_mode="Markdown")
             await refresh_webapp_keyboard(update, context, db, user, "🔄 Отчёт обновлён 👇")
@@ -21065,6 +21048,12 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             except Exception as _e:
                 logger.warning(f"cash_report_resend sync {_rid}: {_e}")
             _new = None
+            _err = GMSG_LAST_ERR.get(int(_rid), "")
+            if not _n and _err and "не найдено" not in _err:
+                # Mesaj grupta VAR ama düzenlenemedi → yeni mesaj atılmaz (owner 2026-12-05: «yeni
+                # gönderme, yanlış raporun kendisi düzelsin»); sebep owner'a gösterilir.
+                context.result = {"ok": False, "error": "Сообщение в группе не исправлено: " + _err}
+                return
             if not _n:
                 try:
                     _new = await cash_report_post(context.bot, db, _rid)
@@ -25062,6 +25051,9 @@ async def cash_report_post(bot, db, rid):
     return m
 
 
+GMSG_LAST_ERR = {}
+
+
 async def gmsg_sync_cash_report(bot, db, rid):
     """Düzeltilen kasa raporunun grup mesajını yeniden yaz. Mesaj kapanışta rapora
     bağlandıysa (kind='cash_report') onu, eski raporlarda başlıktaki saatle bulur.
@@ -25080,6 +25072,9 @@ async def gmsg_sync_cash_report(bot, db, rid):
             rows = []
     html = cash_report_group_text(db, rep)
     n = 0
+    GMSG_LAST_ERR.pop(int(rid), None)
+    if not rows:
+        GMSG_LAST_ERR[int(rid)] = "сообщение этого отчёта в группе не найдено в журнале Nero"
     for r in rows:
         try:
             m = await bot.edit_message_text(chat_id=int(r["chat_id"]), message_id=int(r["message_id"]),
@@ -25087,6 +25082,7 @@ async def gmsg_sync_cash_report(bot, db, rid):
         except Exception as _e:
             if "not modified" not in str(_e).lower():
                 logger.warning(f"gmsg_sync_cash_report {rid}: {_e}")
+                GMSG_LAST_ERR[int(rid)] = str(_e)[:200]
                 continue
             m = None
         _txt = getattr(m, "text", None) or re.sub(r"<[^>]+>", "", html).replace("&lt;", "<").replace(

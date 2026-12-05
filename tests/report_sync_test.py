@@ -51,8 +51,8 @@ check(any('Напитки: 75 шт' in t for _m, t in EDITS), '«закрыл(а
 # Mesaj düzenlenemezse: düzeltilmiş rapor yeni mesaj olarak gider
 BROKEN['edit'] = True; n0 = len(SENDS)
 act(1, {'action': 'cash_report_edit', 'id': rep['id'], 'expenses': [{'n': 'Пакеты', 'a': 10000}]})
-check(len(SENDS) == n0 + 1 and SENDS[-1].startswith('✏️ <b>ИСПРАВЛЕНО</b>'), 'düzenlenemeyen mesaj → yeni «ИСПРАВЛЕНО» mesajı')
-check('новым сообщением' in REPLIES[-2] or any('новым сообщением' in r for r in REPLIES[-3:]), 'owner\'a bildirildi')
+check(len(SENDS) == n0, 'düzenlenemeyen mesaj → gruba YENİ mesaj atılmaz')
+check(any("can't be edited" in r for r in REPLIES[-3:]), 'owner\'a Telegram hatası yazıldı')
 # Aynı vardiyaya ikinci rapor girilemez (biçim farklı olsa da)
 n1 = db.execute("SELECT COUNT(*) FROM cashreports").fetchone()[0]
 act(1, {'action': 'cash_report_add', 'shift_id': sh['id'], 'cups': [], 'drinks': {}, 'expenses': [], 'daily_pay': 0, 'note': ''})
