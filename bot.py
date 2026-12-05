@@ -20420,6 +20420,36 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "payroll_pdf_all", user.id, user.first_name, None, None,
                        {"period": per, "decade": _dk or None, "size": len(blob)})
 
+        elif action == "cash_report_get":
+            # Tek kasa raporu (owner 2026-12-05): payload yalnız son 15 raporu taşıyor; daha eski /
+            # süzülmüş bir vardiyanın raporu ekranda «сдан» görünüp açılamıyor, düzeltilemiyordu.
+            db = get_db()
+            try:
+                _gid = int(data.get("id") or 0)
+            except Exception:
+                _gid = 0
+            _gr = db.execute(
+                "SELECT id,user_id,user_name,date,created_at,cups_total,itogo,click,payme,karta,terminal,"
+                "cashless,schitano,vyshlo,kassa,bylo,restock,ostalos,sold,expenses,daily_pay,hours,"
+                "start_time,end_time,note,branch_id,edits,edited_at,edited_by_name,"
+                "COALESCE(salary_out,0) AS salary_out FROM cashreports WHERE id=?", (_gid,)).fetchone() if _gid else None
+            _grole = get_role(db, user.id)
+            _gobs = _grole != "owner" and is_observer(db, user.id)
+            if not _gr or (_grole != "owner" and not _gobs and int(_gr["user_id"] or 0) != int(user.id)):
+                context.result = {"ok": False, "error": "Отчёт не найден."}
+                return
+            _grd = dict(_gr)
+            try:
+                _h = json.loads(_grd.get("edits") or "[]")
+                if isinstance(_h, list) and len(_h) > 20:
+                    _grd["edits"] = json.dumps(_h[-20:], ensure_ascii=False)
+            except Exception:
+                _grd["edits"] = ""
+            if _gobs:
+                _grd["daily_pay"] = 0
+                _grd["salary_out"] = 0
+            context.result = {"ok": True, "rep": _grd}
+
         elif action == "cash_report_edit":
             db = get_db()
             if get_role(db, user.id) != "owner":
