@@ -85,8 +85,8 @@ check(cr['user_id'] == 7 and cr['salary_out'] == 300000 + _x_exp and cr['kassa']
       f"rapor: Suhrob 300.000 + Xasanbey {_x_exp} kasadan düşüldü (salary_out={cr['salary_out']}, kassa={cr['kassa']})")
 check(any('Смена продолжается' in (m or '') for m in SENT), 'Xasanbey\'e «смена продолжается» mesajı gitti')
 txt = bot.cash_report_group_text(db, cr)
-check('СУТОЧНЫЙ ОТЧЁТ — GLOBAL COFFEE' in txt and 'Сутки:' in txt and 'Зарплата из кассы' in txt and 'Suhrob' in txt and txt.count('сум</b> (') == 2,
-      'grup metni: suточный başlık, 24 saatlik aralık, kasadan maaş listesi')
+check('СУТОЧНЫЙ ОТЧЁТ — GLOBAL COFFEE' in txt and 'Сутки:' in txt and 'Зарплата из кассы' not in txt and 'Suhrob' not in txt,
+      'grup metni: suточный başlık, 24 saatlik aralık; kasadan maaş listesi GÖSTERİLMEZ (owner 2026-12-06)')
 check(any('СУТОЧНЫЙ ОТЧЁТ' in (m or '') for m in SENT), 'gruba gönderildi')
 r = act(7, {'action': 'cash_report', 'day_close': 1, 'branch_id': 3, 'cups': [], 'vyshlo': 0, 'expenses': [], 'note': ''})
 check(r and r.get('ok') is False and db.execute("SELECT COUNT(*) FROM cashreports WHERE branch_id=3").fetchone()[0] == 2,

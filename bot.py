@@ -19418,7 +19418,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     if daily_pay:
                         t += "━━━━━━━━━━━━━━━━━━━━\n"
                         t += f"<b>💵 Дневной бонус: {fmt_sum(daily_pay)} сум</b>"
-                    if _sal_rows:
+                    if _sal_rows and REPORT_SHOW_SALARY:
                         t += "\n━━━━━━━━━━━━━━━━━━━━\n<b>💵 Зарплата из кассы</b>\n"
                         for _i, _u, _a in _sal_rows:
                             t += f"  <b>{esc_html(display_name_for(db, _u, fallback='?'))}: {fmt_sum(_a)} сум</b>\n"
@@ -25001,7 +25001,9 @@ def cash_report_group_text(db, rep):
                           (int(r.get("id") or 0), SHIFT_PAY_KIND)).fetchall()
     except Exception:
         _sal = []
-    if _sal:
+    # Owner 2026-12-06: grup raporunda «Зарплата из кассы» bölümü GÖSTERİLMEZ (hesaplar
+    # karışıyordu). Kayıt (payments.cr_id) ve kasadan düşüş (salary_out) aynen sürüyor.
+    if _sal and REPORT_SHOW_SALARY:
         t += ("\n" if int(r.get("daily_pay") or 0) else "") + "━━━━━━━━━━━━━━━━━━━━\n<b>💵 Зарплата из кассы</b>\n"
         for x in _sal:
             _w = ""
@@ -25052,6 +25054,7 @@ async def cash_report_post(bot, db, rid):
 
 
 GMSG_LAST_ERR = {}
+REPORT_SHOW_SALARY = False   # grup kasa raporunda «💵 Зарплата из кассы» bölümü (owner 2026-12-06: kapalı)
 
 
 async def gmsg_sync_cash_report(bot, db, rid):
