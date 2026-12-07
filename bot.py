@@ -17108,12 +17108,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             _b = str(data.get("brand") or "")
             if _b not in BRANDS:
                 context.result = {"ok": False, "error": "Неверные данные."}; return
-            if _b == "global":
-                if not _cur:
-                    context.result = {"ok": False, "error": "Сначала задайте PIN для Global.", "need_pin": 1}; return
-                if _ph("".join(ch for ch in str(data.get("pin") or "") if ch.isdigit())) != _cur["val"]:
-                    log_action(db, "brand_switch_fail", user.id, user.first_name, None, None, {})
-                    context.result = {"ok": False, "error": "Неверный PIN."}; return
+            # Global'a geçiş PIN'SİZ (owner 2026-12-07: «niye şifre giriyorum?»). Yalnız owner geçebilir.
             db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"brand_view_{user.id}", _b))
             # Çalışılan şube de o franchise'tan olsun (sipariş, kasa, ürün ekranları doğru yere).
             _B = brand_branch_ids(db, _b)
