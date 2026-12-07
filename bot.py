@@ -378,6 +378,11 @@ def get_db():
     # kadar yeniden yollar; aynı `_oid` ikinci kez İŞLENMEZ (çift kapanış / çift rapor yok).
     db.execute("""CREATE TABLE IF NOT EXISTS api_oids (oid TEXT PRIMARY KEY, uid INTEGER, action TEXT, at TEXT,
         st TEXT DEFAULT 'done')""")
+    # Kasa raporu GÜVENCESİ (owner 2026-12-08: «sabitle»): sunucuya ulaşan her rapor işlenmeden
+    # ÖNCE buraya yazılır; kayıt oluşmazsa ve meşru bir red yoksa dakikada bir yeniden denenir.
+    db.execute("""CREATE TABLE IF NOT EXISTS pending_reports (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor INTEGER, uid INTEGER, payload TEXT, created_at TEXT, done INTEGER DEFAULT 0,
+        tries INTEGER DEFAULT 0, err TEXT, outcome TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS sent_msgs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_id INTEGER, message_id INTEGER, text TEXT, ents TEXT, kb TEXT,
@@ -19081,12 +19086,14 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 if (not _day_close and not _my_act_cr_pre and _cr_ref is not None and "par_light" in _cr_ref.keys()
                         and int(_cr_ref["par_light"] or 0) == 1 and get_role(db, user.id) != "owner"):
                     logger.info(f"cash_report atlandi (paralel, hafif kapanis): uid={user.id} bid={_cr_bid}")
+                    CR_OUTCOME[int(user.id)] = "кассу закрывает напарник (параллельная смена)"
                     await update.message.reply_text("✅ Смена закрыта. Кассу закроет напарник.")
                     return
             except (IndexError, KeyError, TypeError):
                 pass
             if _cr_asst and get_role(db, user.id) != "owner":
                 logger.info(f"cash_report atlandi (asistan): uid={user.id} bid={_cr_bid}")
+                CR_OUTCOME[int(user.id)] = "ассистент/стажёр не один на смене — кассу сдаёт бариста"
                 await update.message.reply_text(
                     "\u2705 \u0421\u043c\u0435\u043d\u0430 \u0437\u0430\u043a\u0440\u044b\u0442\u0430. "
                     "\u041a\u0430\u0441\u0441\u0443 \u0441\u0434\u0430\u0451\u0442 \u0441\u0442\u0430\u0440\u0448\u0438\u0439 "
@@ -19185,6 +19192,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 if not _gst["allowed"]:
                     _gm = ("Закрытие суток выключено владельцем." if not _gst["on"] else
                            f"Сутки уже закрыты. Следующее закрытие — после {_gst['next']}.")
+                    CR_OUTCOME[int(user.id)] = _gm
                     await update.message.reply_text("⛔ " + _gm)
                     context.result = {"ok": False, "error": _gm}
                     return
@@ -19199,6 +19207,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         _mt = datetime.fromisoformat(_dc_prev["created_at"]).strftime("%H:%M")
                     except Exception:
                         _mt = "?"
+                    CR_OUTCOME[int(user.id)] = f"сутки уже закрыты в {_mt}"
                     await update.message.reply_text(f"✅ Сутки уже закрыты в {_mt}. Второй отчёт не нужен.")
                     context.result = {"ok": False, "error": f"Сутки уже закрыты в {_mt}."}
                     return
@@ -19227,6 +19236,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     except Exception:
                         _mt = "?"
                     logger.info(f"cift kapatma engellendi (ayni kisi) uid={user.id} sube={_cr_bid_chk}")
+                    CR_OUTCOME[int(user.id)] = f"касса за эту смену уже сдана в {_mt}"
                     await update.message.reply_text(
                         f"✅ Касса за эту смену уже сдана в {_mt}.\n"
                         "Второй отчёт не нужен. Если в нём ошибка — попросите владельца исправить.",
@@ -24393,6 +24403,7 @@ async def setup_commands(app):
     asyncio.create_task(payment_reminder_loop(app))
     asyncio.create_task(shift_end_warn_loop(app))
     asyncio.create_task(handover_loop(app))
+    asyncio.create_task(pending_reports_loop(app))
     asyncio.create_task(cov_loop(app))
     asyncio.create_task(off7_loop(app))
     asyncio.create_task(scheduled_orders_loop(app))
@@ -25527,6 +25538,103 @@ async def cash_report_watch(bot_obj, uid, delay=None):
         logger.warning(f"cash_report_watch {uid}: {e}")
 
 
+CR_OUTCOME = {}          # uid → meşru red sebebi (rapor bilerek yazılmadı)
+CR_MAX_TRIES = 5
+
+
+async def cash_report_durable(tg_app, actor_id, actor_name, payload, pid=None):
+    """Kasa raporunu GÜVENCEYLE işle: önce pending_reports'a yaz, sonra handler'ı çalıştır;
+    kayıt oluştu ya da meşru red varsa kapat, yoksa hata olarak bırak (döngü yeniden dener).
+    Sonuç günlüğe yazılır → Nero «Журнал действий»nde görünür."""
+    db = get_db()
+    payload = dict(payload, action="cash_report")
+    try:
+        uid = int(payload.get("as_uid") or actor_id)
+    except (TypeError, ValueError):
+        uid = int(actor_id)
+    if pid is None:
+        pid = db.execute("INSERT INTO pending_reports (actor, uid, payload, created_at) VALUES (?,?,?,?)",
+                         (int(actor_id), uid, json.dumps(payload, ensure_ascii=False),
+                          datetime.now(TZ).isoformat())).lastrowid
+        db.commit()
+    before = db.execute("SELECT COALESCE(MAX(id),0) FROM cashreports WHERE user_id=?", (uid,)).fetchone()[0]
+    CR_OUTCOME.pop(uid, None)
+    err = None
+    try:
+        await handle_webapp_data(
+            _ShimUpdate(tg_app.bot, int(actor_id), actor_name or "Бариста", None, json.dumps(payload, ensure_ascii=False)),
+            _ShimContext(tg_app.bot, tg_app.bot_data, uid=int(actor_id)))
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        logger.exception(f"cash_report_durable uid={uid} pid={pid}")
+    db = get_db()
+    after = db.execute("SELECT COALESCE(MAX(id),0) FROM cashreports WHERE user_id=?", (uid,)).fetchone()[0]
+    nm = display_name_for(db, uid, fallback=str(uid))
+    if after > before:
+        db.execute("UPDATE pending_reports SET done=1, outcome='saved', err=NULL, tries=tries+1 WHERE id=?", (pid,))
+        db.commit()
+        return "saved"
+    why = CR_OUTCOME.pop(uid, None)
+    if why and not err:
+        db.execute("UPDATE pending_reports SET done=1, outcome=?, tries=tries+1 WHERE id=?", ("skip: " + why, pid))
+        db.commit()
+        log_action(db, "cash_report_skip", int(actor_id), actor_name or "", uid, nm, {"why": why})
+        return "skip"
+    db.execute("UPDATE pending_reports SET err=?, tries=tries+1 WHERE id=?", (err or "отчёт не записан", pid))
+    db.commit()
+    log_action(db, "cash_report_fail", int(actor_id), actor_name or "", uid, nm,
+               {"err": err or "отчёт не записан", "pid": pid})
+    return "fail"
+
+
+async def pending_reports_loop(app):
+    """Yazılamamış kasa raporlarını dakikada bir yeniden dene."""
+    await asyncio.sleep(70)
+    while True:
+        await pending_reports_tick(app)
+        await asyncio.sleep(60)
+
+
+async def pending_reports_tick(app):
+    """Tek tur: bekleyenleri yeniden dene; CR_MAX_TRIES sonra owner'a sayılarıyla haber ver."""
+    if True:
+        try:
+            db = get_db()
+            since = (datetime.now(TZ) - timedelta(hours=12)).isoformat()
+            for r in db.execute("SELECT * FROM pending_reports WHERE done=0 AND created_at>=? ORDER BY id",
+                                (since,)).fetchall():
+                if int(r["tries"] or 0) >= CR_MAX_TRIES:
+                    db.execute("UPDATE pending_reports SET done=2 WHERE id=?", (int(r["id"]),))
+                    db.commit()
+                    try:
+                        pl = json.loads(r["payload"] or "{}")
+                    except Exception:
+                        pl = {}
+                    nm = display_name_for(db, int(r["uid"]), fallback="?")
+                    cups = sum(int((c or {}).get("s", 0) or 0) for c in (pl.get("cups") or []) if isinstance(c, dict))
+                    txt = (f"⚠️ Отчёт кассы {nm} не удалось записать ({r['err'] or 'ошибка'}).\n"
+                           f"Данные сохранены: продано {cups} шт · вышло {fmt_sum(_norm_amt(pl.get('vyshlo', 0)))} · "
+                           f"расходы {len(pl.get('expenses') or [])} поз.\n"
+                           "Отчёт → Смены и кассы → эта смена → «Внести отчёт».")
+                    for o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+                        try:
+                            await app.bot.send_message(int(o["user_id"]), txt)
+                        except Exception:
+                            pass
+                    continue
+                ar = db.execute("SELECT name FROM users WHERE user_id=?", (int(r["actor"]),)).fetchone()
+                try:
+                    await cash_report_durable(app, int(r["actor"]), (ar["name"] if ar else ""),
+                                              json.loads(r["payload"] or "{}"), pid=int(r["id"]))
+                except Exception as e:
+                    logger.warning(f"pending report retry {r['id']}: {e}")
+            db.execute("DELETE FROM pending_reports WHERE created_at<?",
+                       ((datetime.now(TZ) - timedelta(days=14)).isoformat(),))
+            db.commit()
+        except Exception as e:
+            logger.warning(f"pending_reports_tick: {e}")
+
+
 async def api_action(request):
     """POST {initData|token, data} → sendData ile aynı işi yapar (sipariş/vardiya vb.).
     Kimlik: initData imzası VEYA imzalı jeton (#t=); sonra handle_webapp_data
@@ -25589,18 +25697,24 @@ async def api_action(request):
 
     async def _run():
         err = None
+        if _act == "cash_report":
+            # Ayrı gelen kasa raporu da (sutki kapanışı, eski istemci) GÜVENCEYLE işlenir.
+            try:
+                await cash_report_durable(tg_app, int(user["id"]), user.get("first_name", "Бариста"), json.loads(data_str))
+            except Exception as e:
+                err = e
+                logger.exception(f"api_action cash_report durable FAILED uid={user.get('id')}")
+            return err
         try:
             await handle_webapp_data(shim_update, shim_context)
         except Exception as e:
             err = e
             logger.exception(f"api_action handle_webapp_data FAILED uid={user.get('id')} data={str(data_str)[:200]}")
         if _report is not None:
-            # shift_end başarısız olsa bile rapor yazılır (kasa kaybolmasın) — eski istemcideki kural.
+            # shift_end başarısız olsa bile rapor yazılır (kasa kaybolmasın). GÜVENCEYLE: önce
+            # pending_reports'a yazılır, yazılamazsa döngü yeniden dener.
             try:
-                await handle_webapp_data(
-                    _ShimUpdate(tg_app.bot, user["id"], user.get("first_name", "Бариста"), user.get("username"),
-                                json.dumps(_report, ensure_ascii=False)),
-                    _ShimContext(tg_app.bot, tg_app.bot_data, uid=user["id"]))
+                await cash_report_durable(tg_app, int(user["id"]), user.get("first_name", "Бариста"), _report)
             except Exception:
                 logger.exception(f"api_action combined cash_report FAILED uid={user.get('id')}")
         return err
