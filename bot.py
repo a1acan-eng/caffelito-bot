@@ -20554,6 +20554,65 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "payroll_pdf_all", user.id, user.first_name, None, None,
                        {"period": per, "decade": _dk or None, "size": len(blob)})
 
+        elif action == "shift_group_post":
+            # Raporu olmayan kapanmış vardiyanın bilinenlerini gruba gönder (owner 2026-12-08):
+            # satılan bardaklar (istemci boy adlarıyla yollar) + vardiyada yazılan misafir borçları.
+            # cashreports'a YAZILMAZ — «Было/Осталось» zinciri bozulmasın.
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                _sid = int(data.get("shift_id") or 0)
+            except (TypeError, ValueError):
+                _sid = 0
+            _sh = db.execute("SELECT * FROM shifts WHERE id=?", (_sid,)).fetchone() if _sid else None
+            if not _sh or not _sh["end_time"]:
+                context.result = {"ok": False, "error": "Смена не найдена или ещё открыта."}
+                return
+            from html import escape as _e
+            _nm = display_name_for(db, int(_sh["user_id"]), fallback="?")
+            try:
+                _en = datetime.fromisoformat(_sh["end_time"]).strftime("%d.%m.%Y %H:%M")
+                _st = datetime.fromisoformat(_sh["start_time"]).strftime("%H:%M")
+            except Exception:
+                _en, _st = "", ""
+            _brand = "GLOBAL COFFEE" if branch_brand(db, _sh["branch_id"]) == "global" else "CAFFELITO"
+            txt = (f"<b>📋 СМЕННЫЙ ОТЧЁТ — {_brand}</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                   f"<b>{_e(_nm)}</b> · {_st} → {_en}\n━━━━━━━━━━━━━━━━━━━━\n<b>🥤 Продано</b>\n")
+            _tot = 0
+            for _c in (data.get("cups") or [])[:20]:
+                if isinstance(_c, dict) and int(_c.get("q") or 0) > 0:
+                    _tot += int(_c["q"])
+                    txt += f"  <b>{_e(str(_c.get('n', '')))}: {int(_c['q'])}</b>\n"
+            txt += f"\n  <b>🧮 ИТОГО ПРОДАНО:  {_tot} шт</b>\n"
+            _gd = db.execute("SELECT t.kind, t.amount, g.name FROM guest_tx t LEFT JOIN guests g ON g.id=t.guest_id "
+                             "WHERE t.shift_id=? AND COALESCE(t.voided,0)=0 ORDER BY t.id", (_sid,)).fetchall()
+            if _gd:
+                txt += "━━━━━━━━━━━━━━━━━━━━\n<b>📒 Долги гостей</b>\n"
+                for g in _gd:
+                    k, gn, ga = g["kind"], _e(g["name"] or "?"), fmt_sum(int(g["amount"] or 0))
+                    txt += (f"  🎁 Свои (бесплатно): {gn} — {ga}\n" if k == "free" else
+                            f"  🔴 В долг: {gn} — {ga}\n" if k == "debt" else
+                            f"  🟢 Депозит: {gn} — {ga} (в кассе)\n" if k == "dep" else
+                            f"  🟢 Вернул(а) долг: {gn} — {ga} (в кассе)\n")
+            txt += "━━━━━━━━━━━━━━━━━━━━\n⚠️ <i>Касса через Nero не сдана — деньги и остатки по бумажному отчёту.</i>"
+            _gid = branch_group_id(db, _sh["branch_id"]) if _sh["branch_id"] else None
+            if not _gid:
+                _gid = resolve_group_id(db, int(_sh["user_id"]), context, branch_id=_sh["branch_id"])
+            if not _gid:
+                context.result = {"ok": False, "error": "У филиала нет группы."}
+                return
+            try:
+                _m = await context.bot.send_message(chat_id=int(_gid), text=txt, parse_mode="HTML")
+                sent_msg_tag(db, _m, "shift_report", _sid)
+            except Exception as _e_sp:
+                context.result = {"ok": False, "error": f"Telegram: {_e_sp}"[:200]}
+                return
+            log_action(db, "shift_group_post", user.id, user.first_name, int(_sh["user_id"]), _nm,
+                       {"shift_id": _sid, "cups": _tot, "debts": len(_gd)})
+            context.result = {"ok": True}
+
         elif action == "cash_report_get":
             # Tek kasa raporu (owner 2026-12-05): payload yalnız son 15 raporu taşıyor; daha eski /
             # süzülmüş bir vardiyanın raporu ekranda «сдан» görünüp açılamıyor, düzeltilemiyordu.
