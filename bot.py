@@ -6998,6 +6998,26 @@ def ho_tick(db, now, cfg=None):
                        (datetime.now(TZ).isoformat(), int(r["id"])))
             db.commit()
             continue
+        if not r["b2_arrived_at"]:
+            # Gelişi kaydedilmemiş sменщик (eski sürümde owner'ın başlattığı vardiya): şubede bu
+            # vardiyadan en az 1 saat sonra açılmış, paralel olmayan AÇIK barista vardiyası varsa
+            # gelişi o anki başlangıcıyla işlenir — sверхурочно orada durur.
+            try:
+                _st0 = db.execute("SELECT start_time FROM shifts WHERE id=?", (int(r["shift_id"]),)).fetchone()
+                _lim = (datetime.fromisoformat(_st0["start_time"]) + timedelta(hours=1)).isoformat() if _st0 else None
+                if _lim:
+                    for _b2 in db.execute(
+                            "SELECT * FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NULL AND user_id!=? "
+                            "AND start_time>=? AND par_of IS NULL ORDER BY start_time", (int(r["branch_id"] or 1),
+                                                                                      int(r["user_id"]), _lim)).fetchall():
+                        if ho_shift_is_barista(db, dict(_b2)):
+                            ho_on_b2_arrival(db, cfg, dict(_b2))
+                            r = ho_row_for_shift(db, r["shift_id"])
+                            log_action(db, "ho_arrival_healed", 0, "system", int(r["user_id"]), r["user_name"] or "",
+                                       {"shift_id": int(r["shift_id"]), "b2": int(_b2["user_id"]), "at": _b2["start_time"]})
+                            break
+            except Exception as _e_heal:
+                logger.warning(f"ho arrival heal: {_e_heal}")
         if r["b2_arrived_at"]:
             if r["draft"]:
                 out.append((r, "finalize"))
@@ -15026,7 +15046,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             _hrow_e = ho_row_for_shift(db, active["id"]) if ho_enabled(_hocfg_e) else None
             # Paralel: напарник şubede kalıyor → erken çıkış şubeyi boş bırakmaz, kilit yok.
             # Owner kendisi kapatıyorsa da kilit yok (izin owner'ın kendisi).
-            if _hrow_e and (_par_open or _as_owner or close_free_on(db, user.id)):
+            if _hrow_e and (_par_open or _as_owner or close_free_on(db, user.id)
+                            or get_role(db, user.id) == "owner"):
                 _hrow_e = ho_free_approve(db, _hrow_e)
             if _hrow_e and not _hrow_e["finalized"]:
                 try:
@@ -17790,6 +17811,23 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 db.commit()
             except Exception:
                 pass
+            # ПЕРЕДАЧА СМЕНЫ (owner 2026-12-07): owner'ın başlattığı vardiya da «sменщик geldi»
+            # sayılır — yoksa 1. baristanın ×1,5'i durmuyor, «Передаю смену» da «сменщик ещё не
+            # начал смену» deyip reddediyordu. Normal açılıştaki kancaların AYNISI.
+            _ho_close_f = None
+            try:
+                _hocfg_f = op_cfg(db)
+                if ho_enabled(_hocfg_f):
+                    ho_get_or_create(db, _hocfg_f, sh)
+                    _ho_close_f = ho_on_b2_arrival(db, _hocfg_f, dict(sh))
+            except Exception as _e_hof:
+                logger.warning(f"handover on force start: {_e_hof}")
+            try:
+                if _ho_close_f is not None:
+                    await ho_finalize(context.bot, context.bot_data, db, _ho_close_f, "after_extra_work",
+                                      end_dt=datetime.fromisoformat(sh["start_time"]))
+            except Exception as _e_hff:
+                logger.warning(f"handover finalize on force start: {_e_hff}")
             _nm = display_name_for(db, target_id, fallback="?")
             _stdt = datetime.fromisoformat(sh["start_time"])
             _st = _stdt.strftime("%H:%M")
