@@ -4516,6 +4516,82 @@ def intern_info(db, uid):
         return None
 
 
+# ─── PROFİL (owner 2026-12-07): kimlik · bu ay · programım · başarılar ─────
+PROF_MILESTONES = (10, 25, 50, 100, 250, 500)
+
+
+def my_profile(db, uid, role="barista"):
+    """Nero «Мой профиль» verisi. Para YOK (o «Бухгалтерия»da); yalnız kimlik, bu ayın
+    emek sayıları, önümüzdeki vardiyalar ve başarılar."""
+    uid = int(uid)
+    out = {"since": "", "cat": "", "rate": 0, "branch": "", "intern": None,
+           "m": {"h": 0, "n": 0, "cups": 0, "late": 0}, "next": [], "ach": []}
+    try:
+        pi = barista_pay_info(db, uid, branch_id=acting_branch_id(db, uid))
+        out["cat"] = pi.get("cat_name") or ""
+        out["rate"] = int(pi.get("rate") or 0)
+        out["branch"] = (get_branch(db, acting_branch_id(db, uid)) or {}).get("name", "")
+        out["intern"] = intern_info(db, uid)
+        r = db.execute("SELECT MIN(start_time) AS s FROM shifts WHERE user_id=? AND start_time IS NOT NULL",
+                       (uid,)).fetchone()
+        u = db.execute("SELECT created_at FROM users WHERE user_id=?", (uid,)).fetchone()
+        _cands = [str(x)[:10] for x in ((r["s"] if r else None), (u["created_at"] if u else None)) if x]
+        out["since"] = min(_cands) if _cands else ""
+        per = current_period()
+        rows = db.execute("SELECT id, hours, drinks FROM shifts WHERE user_id=? AND end_time IS NOT NULL "
+                          "AND period=?", (uid, per)).fetchall()
+        out["m"]["n"] = len(rows)
+        out["m"]["h"] = round(sum(float(x["hours"] or 0) for x in rows), 1)
+        out["m"]["cups"] = sum(_drinks_count(x["drinks"]) for x in rows)
+        out["m"]["late"] = int(db.execute(
+            "SELECT COUNT(*) FROM opening_delays WHERE user_id=? AND period=? AND COALESCE(charge_min,0)>0 "
+            "AND COALESCE(status,'') NOT IN ('void','waived','rejected')", (uid, per)).fetchone()[0] or 0)
+        # Programım: bugünden 7 gün
+        tpls = grid_templates(db)
+        today = datetime.now(TZ).replace(tzinfo=None).date()
+        for i in range(8):
+            d = today + timedelta(days=i)
+            wk = (d - timedelta(days=d.weekday())).isoformat()
+            c = db.execute("SELECT code FROM shift_grid WHERE week_key=? AND day=? AND user_id=?",
+                           (wk, d.weekday(), uid)).fetchone()
+            code = (c["code"] if c else "") or ""
+            if not code or code == "off":
+                continue
+            out["next"].append({"d": d.isoformat(), "t": grid_code_text(db, code, tpls), "sick": 1 if code == "sick" else 0})
+            if len(out["next"]) >= 5:
+                break
+        # Başarılar
+        allr = db.execute("SELECT id, drinks FROM shifts WHERE user_id=? AND end_time IS NOT NULL ORDER BY start_time DESC",
+                          (uid,)).fetchall()
+        late_ids = {int(x["shift_id"]) for x in db.execute(
+            "SELECT shift_id FROM opening_delays WHERE user_id=? AND shift_id IS NOT NULL AND COALESCE(charge_min,0)>0 "
+            "AND COALESCE(status,'') NOT IN ('void','waived','rejected')", (uid,)).fetchall()}
+        streak = 0
+        for x in allr:
+            if int(x["id"]) in late_ids:
+                break
+            streak += 1
+        best = max([_drinks_count(x["drinks"]) for x in allr] or [0])
+        total = len(allr)
+        if streak >= 5:
+            out["ach"].append({"i": "local_fire_department", "t": f"{streak} смен без опозданий", "c": "#ff8a3d"})
+        if best >= 50:
+            out["ach"].append({"i": "emoji_events", "t": f"Рекорд: {best} стаканов за смену", "c": "#ffd84d"})
+        ms = [m for m in PROF_MILESTONES if total >= m]
+        if ms:
+            out["ach"].append({"i": "military_tech", "t": f"{ms[-1]}+ смен в Nero", "c": "#7aa2ff"})
+        try:
+            if out["since"]:
+                mo = (today.year - int(out["since"][:4])) * 12 + today.month - int(out["since"][5:7])
+                if mo >= 1:
+                    out["ach"].append({"i": "favorite", "t": f"{mo} мес. в команде", "c": "#ff6b8b"})
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"my_profile({uid}): {e}")
+    return out
+
+
 # ─── Staj bitti → owner KARAR VERİR (owner 2026-11-02) ───────────────────
 # Otomatik geçiş YOK («ben onay verene kadar geçmesin»). DM'de düğmeler: kategoriler
 # (önce stajyer kategorisinin «следующая категория»sı) + «Продлить 7/15/30 дн.»;
@@ -11913,6 +11989,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"on_now={quote(json.dumps(on_now_rows(db, user_id), ensure_ascii=False))}",
         f"par_mate={quote(json.dumps(_par_mate_names(db, user_id), ensure_ascii=False))}",
         f"asst_kasa={_asst_kasa_now(db, user_id)}",
+        f"my_prof={quote(json.dumps(my_profile(db, user_id, role), ensure_ascii=False))}",
         f"xfers={quote(json.dumps(xfer_rows(db, user_id, role), ensure_ascii=False))}",
         f"night_cfg={quote(json.dumps(night_cfg(db) if role == 'owner' else {}, ensure_ascii=False))}",
         f"payday={quote(json.dumps(payday_cfg(db) if role == 'owner' else {}, ensure_ascii=False))}",
