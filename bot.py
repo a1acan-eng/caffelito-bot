@@ -19726,7 +19726,12 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             dessert_bonus = int(sh["dessert_bonus"] or 0)
             new_bonus = drinks_bonus + dessert_bonus
             new_total = int(sh["hourly_pay"] or 0) + new_bonus
-            daily_pay = max(0, int(_norm_amt(data.get("daily_pay", 0))))
+            # «Дневной бонус» elle girilmediyse (owner 2026-12-08: «neden otomatik hesap yapmıyor»)
+            # bardaklardan kategorinin fiyatlarıyla hesaplanan bonusun tamamı.
+            if data.get("daily_pay") is None or data.get("daily_auto"):
+                daily_pay = new_bonus
+            else:
+                daily_pay = max(0, int(_norm_amt(data.get("daily_pay", 0))))
             if daily_pay > new_bonus:
                 daily_pay = new_bonus
             kassa = vsh - sdachi - daily_pay
@@ -19764,11 +19769,20 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # Değer hesaplanmaya, cashreports.kassa'ya ve denetim günlüğüne
             # yazılmaya DEVAM EDİYOR — yalnızca bu mesajda gösterilmiyor.
             # Gruba giden «СМЕННЫЙ ОТЧЁТ» mesajında zaten hiç yoktu.
+            # Gruba da gider (owner 2026-12-08: kayıp raporu sonradan girince grupta da görünsün).
+            _posted = None
+            try:
+                _rid_add = db.execute("SELECT MAX(id) FROM cashreports WHERE user_id=?", (sh["user_id"],)).fetchone()[0]
+                if _rid_add:
+                    _posted = await cash_report_post(context.bot, db, int(_rid_add))
+            except Exception as _e_post:
+                logger.warning(f"cash_report_add group post: {_e_post}")
             await update.message.reply_text(
                 f"🧾 Отчёт внесён — *{md_safe(_anm)}*\n"
                 f"🥤 Продано: {cups_total} шт · 💰 бонус: {fmt_sum(new_bonus)} сум\n"
                 f"💵 Дневной бонус: {fmt_sum(daily_pay)}\n"
-                "_Смена пересчитана: часы не менялись._",
+                + ("📤 Отчёт отправлен в группу\n" if _posted is not None else "")
+                + "_Смена пересчитана: часы не менялись._",
                 parse_mode="Markdown")
 
         elif action == "op_cfg_save":
