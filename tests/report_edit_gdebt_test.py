@@ -5,8 +5,10 @@ FAIL = []
 def check(c, m):
     print(('  ok  ' if c else '  FAIL ') + m)
     if not c: FAIL.append(m)
+SENT_T = []
 class FB:
     async def send_message(self, *a, **k):
+        SENT_T.append(k.get('text'))
         class M: message_id = 1
         return M()
     def __getattr__(self, n):
@@ -43,4 +45,14 @@ cr2 = db.execute("SELECT * FROM cashreports WHERE id=?", (cr['id'],)).fetchone()
 check(cr2['expenses_total'] == 161000 and 'gdebts' in cr2['edits'], 'оплата/депозит не идут в расходы; история сохранена')
 txt = bot.cash_report_group_text(db, cr2)
 check('Долги гостей' in txt and 'Лола' in txt and 'Вернул(а) долг' in txt, 'текст группы содержит долги гостей')
+# 3) «Внести отчёт»ta дневной бонус elle girilmezse bardaklardan otomatik (owner 2026-12-08)
+db.execute("UPDATE shifts SET end_time=? WHERE end_time IS NULL", (now.isoformat(),)); db.commit()
+bot.start_shift(db, 6, custom_start=(now - timedelta(hours=7)).isoformat(), branch_id=1)
+sh2 = bot.end_shift(db, 6, {})
+act(1, {'action': 'cash_report_add', 'shift_id': sh2['id'], 'cups': [{'n': 'Стакан 400', 'b': 50, 'r': 0, 'o': 10}],
+        'drinks': {'ml400': 40}, 'expenses': [], 'daily_pay': None, 'daily_auto': 1, 'note': ''})
+cr3 = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()
+b3 = db.execute("SELECT bonus FROM shifts WHERE id=?", (sh2['id'],)).fetchone()['bonus']
+check(int(b3 or 0) > 0 and int(cr3['daily_pay'] or 0) == int(b3), f"дневной бонус otomatik = vardiya bonusu ({cr3['daily_pay']} / {b3})")
+check(any('СМЕННЫЙ ОТЧЁТ' in (x or '') for x in SENT_T), 'внесённый отчёт ушёл в группу')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
