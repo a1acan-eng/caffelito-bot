@@ -1730,7 +1730,11 @@ def acting_branch_id(db, user_id):
         r = db.execute("SELECT val FROM meta WHERE k=?", (f"cur_branch_{user_id}",)).fetchone()
         if r and r["val"]:
             b = int(r["val"])
-            if get_branch(db, b):
+            # Çalışanın oturum şubesi KENDİ franchise'ından olmalı (owner 2026-12-09: Global'daki
+            # Элегант'ta eski «C5» oturumu kalmıştı → «Сейчас на смене»de C5'ten Karina, şube «1»,
+            # C5 kategorisi). Başka franchise'ın şubesi yok sayılır; owner hariç (franchise seçer).
+            if get_branch(db, b) and (get_role(db, user_id) == "owner"
+                                      or branch_brand(db, b) == user_home_brand(db, user_id)):
                 return b
     except Exception:
         pass
