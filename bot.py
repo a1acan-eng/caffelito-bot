@@ -10361,6 +10361,57 @@ def shift_as_report(sh_row):
     }
 
 
+# ─── PDF TEMASI (owner 2026-12-09): Nero'nun koyu teması — siyah zemin, beyaz yazı,
+# altın vurgu. Eski sıcak (kahverengi) renkler tek yerde eşlenir; altbilgi fpdf'in
+# footer()'ında: sayfa sonu boşluğuna elle yazılınca kütüphane YENİ SAYFA açıyordu
+# (yalnız «Caffelito · Nero» yazan boş üçüncü sayfa).
+PDF_BG = (11, 11, 13)
+PDF_COLMAP = {
+    (40, 30, 16): (245, 245, 247),     # ana metin
+    (150, 132, 100): (255, 216, 77),   # başlıklar → altın
+    (120, 106, 84): (160, 160, 168),   # alt metin
+    (110, 96, 74): (160, 160, 168),
+    (90, 78, 60): (200, 200, 206),
+    (160, 146, 122): (110, 110, 118),  # altbilgi
+    (170, 40, 30): (255, 107, 97),     # kırmızı
+    (176, 112, 20): (255, 170, 60),    # «→ надбавка» turuncu
+    (40, 92, 160): (122, 162, 255),    # transfer mavisi
+}
+PDF_DRAWMAP = {(214, 203, 184): (48, 49, 54)}
+
+
+def _nero_pdf_class():
+    from fpdf import FPDF
+
+    class NeroPDF(FPDF):
+        def header(self):
+            with self.local_context():
+                FPDF.set_fill_color(self, *PDF_BG)
+                self.rect(0, 0, self.w, self.h, style="F")
+                FPDF.set_fill_color(self, 255, 216, 77)
+                self.rect(0, 0, self.w, 1.2, style="F")
+
+        def footer(self):
+            if not self.fonts:
+                return
+            self.set_y(-12)
+            self.set_font("nero", "", 7.5)
+            FPDF.set_text_color(self, 110, 110, 118)
+            self.cell(0, 5, "Nero · " + str(self.page_no()), align="C")
+
+        def set_text_color(self, r, g=-1, b=-1):
+            if g != -1 and (r, g, b) in PDF_COLMAP:
+                r, g, b = PDF_COLMAP[(r, g, b)]
+            return FPDF.set_text_color(self, r, g, b)
+
+        def set_draw_color(self, r, g=-1, b=-1):
+            if g != -1 and (r, g, b) in PDF_DRAWMAP:
+                r, g, b = PDF_DRAWMAP[(r, g, b)]
+            return FPDF.set_draw_color(self, r, g, b)
+
+    return NeroPDF
+
+
 def _pdf_fmt(n):
     """Rapordaki para/adet bicimi — ekranla ayni: 22.200"""
     try:
@@ -10445,7 +10496,7 @@ def build_report_pdf(db, rep_row, partial=False, op_row=None):
     from fpdf import FPDF
 
     r = dict(rep_row)
-    pdf = FPDF(format="A4")
+    pdf = _nero_pdf_class()(format="A4")
     pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_font("nero", "", os.path.join(PDF_FONT_DIR, "NeroSans.ttf"))
     pdf.add_font("nero", "B", os.path.join(PDF_FONT_DIR, "NeroSans-Bold.ttf"))
@@ -10461,6 +10512,8 @@ def build_report_pdf(db, rep_row, partial=False, op_row=None):
         pdf.set_font("nero", style, sz)
         pdf.set_text_color(*col)
         y = pdf.get_y()
+        if y + gap > pdf.page_break_trigger:   # satır iki sayfaya bölünmesin
+            pdf.add_page(); y = pdf.get_y()
         pdf.cell(W * 0.62, gap, left, new_x="RIGHT", new_y="TOP")
         pdf.set_xy(pdf.l_margin + W * 0.62, y)
         pdf.cell(W * 0.38, gap, right, align="R", new_x="LMARGIN", new_y="NEXT")
@@ -10530,10 +10583,6 @@ def build_report_pdf(db, rep_row, partial=False, op_row=None):
         rule()
         line("Кассовый отчёт по этой смене не сдан", 9.5, "", gap=6,
              col=(120, 106, 84))
-        pdf.set_y(-14)
-        pdf.set_font("nero", "", 7.5)
-        pdf.set_text_color(160, 146, 122)
-        pdf.cell(0, 5, "Caffelito · Nero", align="C")
         return bytes(pdf.output())
 
     # ── Odemeler ────────────────────────────────────────────────────────
@@ -10576,10 +10625,6 @@ def build_report_pdf(db, rep_row, partial=False, op_row=None):
         pdf.multi_cell(0, 5.5, _note)
 
     # ── Alt bilgi ───────────────────────────────────────────────────────
-    pdf.set_y(-14)
-    pdf.set_font("nero", "", 7.5)
-    pdf.set_text_color(160, 146, 122)
-    pdf.cell(0, 5, "Caffelito · Nero", align="C")
 
     out = pdf.output()
     return bytes(out)
@@ -10636,7 +10681,7 @@ def build_payroll_pdf(db, user_id, period, name=""):
                         (user_id,)).fetchone()
         name = (_u["nm"] if _u else "") or ""
 
-    pdf = FPDF(format="A4")
+    pdf = _nero_pdf_class()(format="A4")
     pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_font("nero", "", os.path.join(PDF_FONT_DIR, "NeroSans.ttf"))
     pdf.add_font("nero", "B", os.path.join(PDF_FONT_DIR, "NeroSans-Bold.ttf"))
@@ -10652,6 +10697,8 @@ def build_payroll_pdf(db, user_id, period, name=""):
         pdf.set_font("nero", style, sz)
         pdf.set_text_color(*col)
         y = pdf.get_y()
+        if y + gap > pdf.page_break_trigger:   # satır iki sayfaya bölünmesin
+            pdf.add_page(); y = pdf.get_y()
         pdf.cell(W * 0.62, gap, left, new_x="RIGHT", new_y="TOP")
         pdf.set_xy(pdf.l_margin + W * 0.62, y)
         pdf.cell(W * 0.38, gap, right, align="R", new_x="LMARGIN", new_y="NEXT")
@@ -10822,11 +10869,6 @@ def build_payroll_pdf(db, user_id, period, name=""):
     # ── Kalan ───────────────────────────────────────────────────────────
     rule()
     row("К ВЫПЛАТЕ", _pdf_fmt(su.get("net")), 14, "B", gap=10)
-
-    pdf.set_y(-14)
-    pdf.set_font("nero", "", 7.5)
-    pdf.set_text_color(160, 146, 122)
-    pdf.cell(0, 5, "Caffelito · Nero", align="C")
     return bytes(pdf.output())
 
 def decade_bounds(period, k):
@@ -11020,7 +11062,7 @@ def build_payroll_decade_pdf(db, period, k):
     XF = payroll_xfers(db, period)
     _today_s = _td.strftime("%d.%m")
     FCC, XFC = (176, 112, 20), (40, 92, 160)
-    pdf = FPDF(format="A4")
+    pdf = _nero_pdf_class()(format="A4")
     pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_font("nero", "", os.path.join(PDF_FONT_DIR, "NeroSans.ttf"))
     pdf.add_font("nero", "B", os.path.join(PDF_FONT_DIR, "NeroSans-Bold.ttf"))
@@ -11035,6 +11077,8 @@ def build_payroll_decade_pdf(db, period, k):
     def row(left, right, sz=10, style="", gap=6.2, col=INK):
         pdf.set_font("nero", style, sz); pdf.set_text_color(*col)
         y = pdf.get_y()
+        if y + gap > pdf.page_break_trigger:   # satır iki sayfaya bölünmesin
+            pdf.add_page(); y = pdf.get_y()
         pdf.cell(W * 0.64, gap, left, new_x="RIGHT", new_y="TOP")
         pdf.set_xy(pdf.l_margin + W * 0.64, y)
         pdf.cell(W * 0.36, gap, right, align="R", new_x="LMARGIN", new_y="NEXT")
@@ -11125,8 +11169,6 @@ def build_payroll_decade_pdf(db, period, k):
         if d["bonus"]:
             line("   бонус за стаканы " + _pdf_fmt(d["bonus"]) + " — выдан из кассы, в сумму не входит", 8, "", gap=5, col=DIM)
         rule(2)
-    pdf.set_y(-14); pdf.set_font("nero", "", 7.5); pdf.set_text_color(160, 146, 122)
-    pdf.cell(0, 5, "Caffelito · Nero", align="C")
     return bytes(pdf.output())
 
 
@@ -11282,7 +11324,7 @@ def build_payroll_all_pdf(db, period):
     fcp = {u: sum(x["pay"] for x in v) for u, v in FC.items()}
     XF = payroll_xfers(db, period)
     _today_s = datetime.now(TZ).strftime("%d.%m")
-    pdf = FPDF(format="A4")
+    pdf = _nero_pdf_class()(format="A4")
     pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_font("nero", "", os.path.join(PDF_FONT_DIR, "NeroSans.ttf"))
     pdf.add_font("nero", "B", os.path.join(PDF_FONT_DIR, "NeroSans-Bold.ttf"))
@@ -11299,6 +11341,8 @@ def build_payroll_all_pdf(db, period):
     def row(left, right, sz=10, style="", gap=6.2, col=INK):
         pdf.set_font("nero", style, sz); pdf.set_text_color(*col)
         y = pdf.get_y()
+        if y + gap > pdf.page_break_trigger:   # satır iki sayfaya bölünmesin
+            pdf.add_page(); y = pdf.get_y()
         pdf.cell(W * 0.66, gap, left, new_x="RIGHT", new_y="TOP")
         pdf.set_xy(pdf.l_margin + W * 0.66, y)
         pdf.cell(W * 0.34, gap, right, align="R", new_x="LMARGIN", new_y="NEXT")
@@ -11391,8 +11435,6 @@ def build_payroll_all_pdf(db, period):
             line("   бонус за стаканы " + _pdf_fmt(su.get("bonus")) + " — выдан из кассы, в сумму не входит",
                  8, "", gap=5, col=DIM)
         rule(2)
-    pdf.set_y(-14); pdf.set_font("nero", "", 7.5); pdf.set_text_color(160, 146, 122)
-    pdf.cell(0, 5, "Caffelito · Nero", align="C")
     return bytes(pdf.output())
 
 
