@@ -11890,7 +11890,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
     except Exception:
         branches_out = []
     # ── Grup mesajlari dizini (yalniz owner; tam metin /api/gmsg ile) ────
-    _gm_out = gmsg_list(db) if role == "owner" else []
+    _gm_out = gmsg_list(db, brand=view_brand(db, user_id)) if role == "owner" else []
     parts_gm = f"gmsgs={quote(json.dumps(_gm_out, ensure_ascii=False))}"
     # ── Aktif davetler (yalniz owner) ───────────────────────────────────
     _inv_out = []
@@ -25394,12 +25394,26 @@ def gmsg_html(new_text, ents, old_text=None):
     return gmsg_render(old_text or "", new_text, ents)[0]
 
 
-def gmsg_list(db, limit=40):
-    """Owner listesi (hafif dizin): [id, sube, 'dd.mm HH:MM', duzeltildi, ilk satir]."""
+def gmsg_list(db, limit=40, brand=None):
+    """Owner listesi (hafif dizin): [id, sube, 'dd.mm HH:MM', duzeltildi, ilk satir].
+    brand verilirse yalnız o franchise'ın şube gruplarının mesajları (owner 2026-12-09:
+    Global ekranında Caffelito'nun mesajları da görünüyordu)."""
     out = []
+    _cb = {}
+    try:
+        for b in get_branches(db, only_active=False):
+            _g = str(b["group_chat_id"] or "").strip()
+            if _g:
+                _cb[_g] = branch_brand(db, b["id"])
+    except Exception:
+        _cb = {}
     try:
         for r in db.execute("SELECT id,chat_id,text,created_at,edited_at FROM sent_msgs "
-                            "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall():
+                            "ORDER BY id DESC LIMIT ?", (int(limit) * 6,)).fetchall():
+            if brand and _cb.get(str(r["chat_id"]), BRAND_DEFAULT) != brand:
+                continue
+            if len(out) >= int(limit):
+                break
             _first = (r["text"] or "").strip().split("\n")[0][:90]
             try:
                 _at = datetime.fromisoformat(r["created_at"]).strftime("%d.%m %H:%M")
