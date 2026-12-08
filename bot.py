@@ -24106,11 +24106,16 @@ def digest_text(db, now):
         if not sh["n"] and not cr["n"]:
             continue
         any_y = True
+        # Satılan bardak VARDİYALARIN kendi kaydından (owner 2026-12-08: yalnız gelen kasa
+        # raporları toplanıyordu → 3 vardiyadan 1 rapor gelince 151 yazıyordu, gerçek ~294).
+        _cups = sum(_drinks_count(r["drinks"]) for r in db.execute(
+            "SELECT drinks FROM shifts WHERE COALESCE(branch_id,1)=? AND end_time IS NOT NULL "
+            "AND start_time>=? AND start_time<?", (bid, a, b)).fetchall())
         t += f"• <b>{_e(x['name'])}</b>: смен {sh['n']} · {float(sh['h'] or 0):g} ч"
-        if cr["n"]:
-            t += f" · продано {int(cr['c'] or 0)} стак."
-            if int(cr["e"] or 0):
-                t += f" · расходы {fmt_sum(int(cr['e']))}"
+        if _cups or cr["n"]:
+            t += f" · продано {_cups or int(cr['c'] or 0)} стак."
+        if cr["n"] and int(cr["e"] or 0):
+            t += f" · расходы {fmt_sum(int(cr['e']))}"
         # Kasa raporu yalnız «does_kasa» kategorilerinden beklenir (ассистент/стажёр saymaz).
         need = db.execute("SELECT COUNT(*) AS n FROM shifts s LEFT JOIN salary_categories c ON c.id=s.cat_id "
                           "WHERE COALESCE(s.branch_id,1)=? AND s.end_time IS NOT NULL AND s.start_time>=? AND s.start_time<? "
