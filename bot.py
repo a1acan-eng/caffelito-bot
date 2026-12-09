@@ -7817,7 +7817,8 @@ def calc_summary(db, user_id, period=None, brand=None):
         "fines_count": len(fines),
         "shifts": [dict(s) for s in shifts],
         "fines_list": [dict(f) for f in fines],
-        "active": (dict(active, pay_from=shift_pay_from_live(db, active)) if active else None),
+        "active": (dict(active, pay_from=shift_pay_from_live(db, active),
+                        pay_to=shift_pay_to_live(db, active)) if active else None),
     }
 
 
@@ -9895,6 +9896,22 @@ def shift_plan(db, uid, start):
 
 def shift_plan_end(db, uid, start):
     return shift_plan(db, uid, start)[1]
+
+
+def shift_pay_to_live(db, sh):
+    """Açık vardiyada ödeme NEREDE DURDU (owner 2026-12-09: «2. vardiyadaki gelip Nero'dan
+    açtıktan sonra 1. baristanın hesabı plan süresinden sonra işlememeli»). Kapanıştaki
+    `shift_pay_cap` kuralının aynısı, «şimdi»ye göre. Döner: {"at": ISO, "by": ad} ya da None."""
+    try:
+        if not sh or sh["end_time"] or not sh["start_time"]:
+            return None
+        st = datetime.fromisoformat(sh["start_time"]).replace(tzinfo=None)
+        cap, by = shift_pay_cap(db, sh, st, datetime.now(TZ).replace(tzinfo=None))
+        if not cap:
+            return None
+        return {"at": cap.isoformat(), "by": display_name_for(db, int(by), fallback="") if by else ""}
+    except Exception:
+        return None
 
 
 def shift_pay_from_live(db, sh):
@@ -12392,10 +12409,15 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
     }
     # Açık vardiyalar: canlı «ödeme başlangıcı» (erken gelen bekliyor) — sayaç kapanışla aynı saysın.
     for _x in rep["shifts"]:
-        if not _x.get("end_time") and _x.get("start_time") and not _x.get("pay_start"):
+        if not _x.get("end_time") and _x.get("start_time"):
             try:
                 _sr = db.execute("SELECT * FROM shifts WHERE id=?", (int(_x["sid"]),)).fetchone()
-                _x["pay_start"] = shift_pay_from_live(db, _sr)
+                if not _x.get("pay_start"):
+                    _x["pay_start"] = shift_pay_from_live(db, _sr)
+                # Sменщик geldiyse ödeme durdu — owner'ın «≈ начислено»su da orada dursun.
+                _pt = shift_pay_to_live(db, _sr)
+                if _pt:
+                    _x["pay_to"] = _pt["at"]
             except Exception:
                 pass
     parts.append(f"rep={quote(json.dumps(rep, ensure_ascii=False))}")
