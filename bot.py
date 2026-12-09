@@ -1666,6 +1666,8 @@ def brand_filter_payload(db, uid, payload):
             v["shifts"] = flist(v.get("shifts") or [])
             v["orders"] = flist(v.get("orders") or [])
             v["fines"] = flist(v.get("fines") or [])
+            if isinstance(v.get("dbon"), list):
+                v["dbon"] = flist(v["dbon"])
             for kk in ("tips", "pays", "loans"):
                 v[kk] = [x for x in (v.get(kk) or []) if not isinstance(x, dict) or str(x.get("nm") or "") in names]
             return v
@@ -11485,6 +11487,88 @@ async def send_pdf_or_report(context, update, db, uid, blob, fname, caption=None
         return False
 
 
+def _dbon_all(db, brand=None):
+    """Kasadan verilen TÜM «Дневной бонус» kayıtları (en yeni üstte).
+    1) cashreports.daily_pay > 0 — her kapanışta yazılır (asıl kaynak).
+    2) ESKİ kayıtlar: kasa raporu sonradan silinmiş ama günlük bonus `payments`ta
+       kendi kendine ödeme olarak kalmış olanlar (daily_bonus_pay_ids yedek eşleşmesi).
+       Kasa raporu duran ödeme (aynı an + aynı tutar) 1)'de zaten sayıldığından atlanır."""
+    out = []
+    for r in db.execute(
+            "SELECT c.id, c.daily_pay AS amount, c.created_at AS at, c.branch_id AS bid, c.user_id AS uid, "
+            "COALESCE(NULLIF(c.period,''), substr(c.created_at,1,7)) AS per, "
+            "COALESCE(u.display_name,u.name,c.user_name) AS nm "
+            "FROM cashreports c LEFT JOIN users u ON u.user_id=c.user_id "
+            "WHERE COALESCE(c.daily_pay,0)>0").fetchall():
+        out.append({"id": r["id"], "src": "kassa", "amount": int(r["amount"] or 0), "at": r["at"] or "",
+                    "per": str(r["per"] or "")[:7], "bid": r["bid"] or 0, "uid": r["uid"] or 0, "nm": r["nm"] or "?",
+                    "brand": None})
+    try:
+        _withcr = {x["id"] for x in db.execute(
+            "SELECT p.id FROM payments p JOIN cashreports c ON c.user_id=p.user_id AND c.created_at=p.paid_at "
+            "AND c.daily_pay=p.amount WHERE p.paid_by=p.user_id AND COALESCE(c.daily_pay,0)>0").fetchall()}
+        _legacy = set()
+        for k in db.execute("SELECT DISTINCT user_id, period FROM payments WHERE paid_by=user_id "
+                            "AND user_id IS NOT NULL AND COALESCE(period,'')<>''").fetchall():
+            _legacy |= set(daily_bonus_pay_ids(db, k["user_id"], k["period"]) or [])
+        _legacy -= _withcr
+        if _legacy:
+            q = ",".join("?" * len(_legacy))
+            for r in db.execute(
+                    "SELECT p.id, p.amount, p.paid_at AS at, p.period AS per, p.user_id AS uid, p.brand AS brand, "
+                    "COALESCE(u.branch_id,0) AS bid, COALESCE(u.display_name,u.name) AS nm "
+                    f"FROM payments p LEFT JOIN users u ON u.user_id=p.user_id WHERE p.id IN ({q})",
+                    tuple(_legacy)).fetchall():
+                out.append({"id": r["id"], "src": "pay", "amount": int(r["amount"] or 0), "at": r["at"] or "",
+                            "per": str(r["per"] or r["at"] or "")[:7], "bid": r["bid"] or 0, "uid": r["uid"] or 0,
+                            "nm": r["nm"] or "?", "brand": r["brand"]})
+    except Exception as e:
+        logger.warning(f"dbon eski kayitlar: {e}")
+    if brand in BRANDS:
+        _bc = {}
+        def _br(x):
+            if x["src"] == "pay" and x.get("brand") in BRANDS:
+                return x["brand"]
+            b = x["bid"]
+            if b not in _bc:
+                _bc[b] = branch_brand(db, b)
+            return _bc[b]
+        out = [x for x in out if _br(x) == brand]
+    out.sort(key=lambda x: str(x["at"]), reverse=True)
+    return out
+
+
+def _dbon_row(x):
+    return {"id": x["id"], "src": x["src"], "nm": x["nm"], "amount": x["amount"], "at": x["at"],
+            "per": x["per"], "bid": x["bid"] or 1, "uid": x["uid"]}
+
+
+def daily_bonus_report(db, brand=None, recent_months=3):
+    """«Дневной бонус» raporu: TÜM zamanların toplamı + ay ay toplam (hepsi) +
+    son `recent_months` ayın satırları. Daha eski bir ayın satırları istendiğinde
+    `dbon_month` işlemiyle gelir (payload şişmesin)."""
+    rows = _dbon_all(db, brand)
+    months = {}
+    total = 0
+    for x in rows:
+        total += x["amount"]
+        m = months.setdefault(x["per"], {"m": x["per"], "sum": 0, "n": 0})
+        m["sum"] += x["amount"]
+        m["n"] += 1
+    mo = sorted(months.values(), key=lambda v: v["m"], reverse=True)
+    keep = {v["m"] for v in mo[:recent_months]}
+    return {
+        "dbon": [_dbon_row(x) for x in rows if x["per"] in keep],
+        "dbon_mo": mo,
+        "dbon_total": total,
+        "dbon_loaded": sorted(keep),
+    }
+
+
+def daily_bonus_month(db, brand, month):
+    return [_dbon_row(x) for x in _dbon_all(db, brand) if x["per"] == str(month or "")[:7]]
+
+
 def build_reports(db, role, user_id):
     """Отчёт odaları için liste verisi. Owner → tüm baristalar; barista → sadece kendi
     (siparişler + mesai). Her sorgu defansif (kolon yoksa boş döner, state patlamasın)."""
@@ -12407,6 +12491,13 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                    "settled": int(r["settled"] or 0), "settled_at": r["settled_at"] or "", "via": r["via"] or ""} for r in _fi],
         "loans": [{"id": r["id"], "nm": r["nm"] or "?", "amount": r["amount"] or 0, "reason": r["reason"] or "", "status": r["status"] or "", "at": r["created_at"]} for r in _lo],
     }
+    # «Дневной бонус» (kasadan çıkan bardak parası) — owner 2026-12-09: «toplamda ve
+    # her ay ne kadar gittiğini neden göstermiyorsun». Kayıtlar + ay ay toplam + tüm zaman.
+    if role == "owner" and not _obs:
+        try:
+            rep.update(daily_bonus_report(db, LEDGER_BRAND.get()))
+        except Exception as e:
+            logger.warning(f"rep dbon: {e}")
     # Açık vardiyalar: canlı «ödeme başlangıcı» (erken gelen bekliyor) — sayaç kapanışla aynı saysın.
     for _x in rep["shifts"]:
         if not _x.get("end_time") and _x.get("start_time"):
@@ -20680,6 +20771,15 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "shift_group_post", user.id, user.first_name, int(_sh["user_id"]), _nm,
                        {"shift_id": _sid, "cups": _tot, "debts": len(_gd)})
             context.result = {"ok": True}
+
+        elif action == "dbon_month":
+            # «Дневной бонус» odasında eski bir ayın satırları (payload son 3 ayı taşır).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            _m = str(data.get("m") or "")[:7]
+            context.result = {"ok": True, "m": _m, "rows": daily_bonus_month(db, view_brand(db, user.id), _m)}
 
         elif action == "cash_report_get":
             # Tek kasa raporu (owner 2026-12-05): payload yalnız son 15 raporu taşıyor; daha eski /
