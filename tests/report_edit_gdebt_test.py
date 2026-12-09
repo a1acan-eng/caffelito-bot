@@ -55,4 +55,21 @@ cr3 = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone(
 b3 = db.execute("SELECT bonus FROM shifts WHERE id=?", (sh2['id'],)).fetchone()['bonus']
 check(int(b3 or 0) > 0 and int(cr3['daily_pay'] or 0) == int(b3), f"дневной бонус otomatik = vardiya bonusu ({cr3['daily_pay']} / {b3})")
 check(any('СМЕННЫЙ ОТЧЁТ' in (x or '') for x in SENT_T), 'внесённый отчёт ушёл в группу')
+# 4) Owner Karina'nın bardak bonusunu KAPATTI → «Внести отчёт» ve düzeltme bonusu geri getirmez
+db.execute("UPDATE users SET cup_bonus_off=1 WHERE user_id=6"); db.commit()
+bot.start_shift(db, 6, custom_start=(now - timedelta(hours=6)).isoformat(), branch_id=1)
+sh4 = bot.end_shift(db, 6, {})
+check(db.execute("SELECT cbo FROM shifts WHERE id=?", (sh4['id'],)).fetchone()[0] == 1, 'kapanışta «bonus kapalı» donduruldu')
+act(1, {'action': 'cash_report_add', 'shift_id': sh4['id'], 'cups': [{'n': 'Стакан 400', 'b': 50, 'r': 0, 'o': 10}],
+        'drinks': {'ml400': 40}, 'expenses': [], 'daily_pay': None, 'daily_auto': 1, 'note': ''})
+cr4 = db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 1").fetchone()
+b4 = db.execute("SELECT bonus FROM shifts WHERE id=?", (sh4['id'],)).fetchone()['bonus']
+check(int(b4 or 0) == 0 and int(cr4['daily_pay'] or 0) == 0, f"внесение: bonus kapalı → 0 ({b4} / {cr4['daily_pay']})")
+act(1, {'action': 'cash_report_edit', 'id': cr4['id'], 'drinks': {'ml400': 60}, 'daily_auto': 1})
+b4e = db.execute("SELECT bonus FROM shifts WHERE id=?", (sh4['id'],)).fetchone()['bonus']
+check(int(b4e or 0) == 0, f'düzeltme: bonus kapalı kaldı ({b4e})')
+# Eski vardiya (anahtar kapanmadan önce kapanmış): düzeltmede bonusu korunur
+act(1, {'action': 'cash_report_edit', 'id': cr3['id'], 'drinks': {'ml400': 41}, 'daily_auto': 1})
+b3e = db.execute("SELECT bonus FROM shifts WHERE id=?", (sh2['id'],)).fetchone()['bonus']
+check(int(b3e or 0) > 0, f'eski vardiyanın bonusu sonradan kapatılan anahtardan etkilenmedi ({b3e})')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)

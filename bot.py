@@ -1064,6 +1064,8 @@ def get_db():
                        ("cat_name", "TEXT"), ("rate", "INTEGER"),
                        ("par_light", "INTEGER"), ("par_by", "INTEGER"),
                        ("par_adj", "INTEGER"), ("par_n", "INTEGER"),
+                       # cbo: kapanış anında owner bu kişinin bardak bonusunu kapatmış mıydı (snapshot)
+                       ("cbo", "INTEGER"),
                        # par_with: hafif kapanış anında AÇIK olan напарник vardiya id'leri («,5,9,»)
                        ("par_with", "TEXT"),
                        # par_of: PARALEL GRUP kökü (ilk baristanın vardiya id'si). Yalnız
@@ -9841,6 +9843,23 @@ def user_cup_bonus_off(db, uid):
         return False
 
 
+def shift_cup_bonus_off(db, sh):
+    """Bu vardiyada bardak bonusu kapalı mı? Kapanışta dondurulan `cbo` varsa o —
+    sonradan anahtar değişse de eski vardiyanın hesabı değişmez. Yoksa (eski kayıt /
+    henüz kapanmamış) kişinin şu anki ayarı."""
+    try:
+        if sh is None:
+            return False
+        v = sh["cbo"] if "cbo" in sh.keys() else None
+        if v is not None:
+            return bool(int(v))
+        if sh["end_time"]:
+            return False      # anahtar yokken kapanmış eski vardiya — bonus vardı
+        return user_cup_bonus_off(db, int(sh["user_id"]))
+    except Exception:
+        return False
+
+
 def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
     """Paralel vardiyada bardak bonusundan PAY ALIR mı? Stajyer, KPI kategorisi,
     owner'ın bonusunu kapattığı kişi ve Global almaz — onların payı bölene de
@@ -10155,7 +10174,7 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
     db.execute(
         "UPDATE shifts SET end_time=?, hours=?, drinks=?, bonus=?, hourly_pay=?, total=?, note=?, "
         "desserts=?, dessert_bonus=?, overtime=?, overtime_h=?, par_light=?, par_n=?, par_with=?, "
-        "night_h=?, night_k=?, night_pay=?, night_cfg=?, pay_end=?, pay_by=?, pay_start=? WHERE id=?",
+        "night_h=?, night_k=?, night_pay=?, night_cfg=?, pay_end=?, pay_by=?, pay_start=?, cbo=? WHERE id=?",
         (end_dt.isoformat(), hours, json.dumps(drinks or {}, ensure_ascii=False),
          bonus, hourly_pay, total, note or "",
          json.dumps(desserts or {}, ensure_ascii=False), dessert_bonus, ot_shift, ot_h,
@@ -10164,6 +10183,7 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
          _np["h"], _np["k"], _np["pay"], json.dumps(_ncfg, ensure_ascii=False),
          _pay_end.isoformat() if _pay_end else None, _pay_by,
          _pay_from.isoformat() if _pay_from else None,
+         1 if user_cup_bonus_off(db, user_id) else 0,
          active["id"]))
     if _pay_end:
         log_action(db, "pay_capped", 0, "Nero", int(user_id), display_name_for(db, user_id, fallback="?"),
@@ -15571,7 +15591,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             note = data.get("note", "")
             _pi = barista_pay_info(db, user.id)
             _bp = get_caffelito_bonus(db) if _pi["bonus_system"] == "caffelito" else get_prices(db)
-            bonus = 0 if _pi["use_kpi"] else calc_bonus(drinks, _bp)
+            bonus = 0 if (_pi["use_kpi"] or user_cup_bonus_off(db, user.id)) else calc_bonus(drinks, _bp)
             hourly_pay = int(hours * int(_pi["rate"]))
             total = hourly_pay + bonus
             period = current_period()
@@ -19974,7 +19994,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _pi2 = barista_pay_info(db, sh["user_id"], branch_id=sh["branch_id"])
                 _bsys = _pi2["bonus_system"]; _kpi = int(_pi2["use_kpi"] or 0)
             _prices = get_caffelito_bonus(db) if _bsys == "caffelito" else get_prices(db)
-            drinks_bonus = 0 if _kpi else calc_bonus(drinks, _prices)
+            drinks_bonus = 0 if (_kpi or shift_cup_bonus_off(db, sh)) else calc_bonus(drinks, _prices)
             dessert_bonus = int(sh["dessert_bonus"] or 0)
             new_bonus = drinks_bonus + dessert_bonus
             new_total = int(sh["hourly_pay"] or 0) + new_bonus
@@ -20979,7 +20999,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     _e_pi = barista_pay_info(db, _edit_sh["user_id"], branch_id=_edit_sh["branch_id"])
                     _e_bsys = _e_pi["bonus_system"]; _e_kpi = int(_e_pi["use_kpi"] or 0)
                 _e_prices = get_caffelito_bonus(db) if _e_bsys == "caffelito" else get_prices(db)
-                _e_drinks_bonus = 0 if _e_kpi else calc_bonus(_recomp_drinks, _e_prices)
+                _e_drinks_bonus = 0 if (_e_kpi or shift_cup_bonus_off(db, _edit_sh)) else calc_bonus(_recomp_drinks, _e_prices)
                 _recomp_bonus = _e_drinks_bonus + int(_edit_sh["dessert_bonus"] or 0)
             exps_in = data.get("expenses")
             if isinstance(exps_in, list):
