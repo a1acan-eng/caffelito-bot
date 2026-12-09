@@ -909,7 +909,7 @@ def get_db():
     # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
     for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
                       ("salary_categories", "brand TEXT"), ("cashreports", "day_close INTEGER DEFAULT 0"),
-                      ("users", "digest_on INTEGER DEFAULT 0"),
+                      ("users", "digest_on INTEGER DEFAULT 0"), ("users", "cup_bonus_off INTEGER DEFAULT 0"),
                       ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
@@ -9832,6 +9832,33 @@ def par_is_intern(db, user_id, branch_id=None, shift_row=None):
     return False
 
 
+def user_cup_bonus_off(db, uid):
+    """Owner bu kişinin bardak bonusunu kapattı mı? (owner 2026-12-09, kategori ne olursa olsun)"""
+    try:
+        r = db.execute("SELECT COALESCE(cup_bonus_off,0) AS o FROM users WHERE user_id=?", (int(uid),)).fetchone()
+        return bool(r and int(r["o"] or 0))
+    except Exception:
+        return False
+
+
+def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
+    """Paralel vardiyada bardak bonusundan PAY ALIR mı? Stajyer, KPI kategorisi,
+    owner'ın bonusunu kapattığı kişi ve Global almaz — onların payı bölene de
+    katılmaz, bonusu alabilenler arasında eşit bölünür."""
+    try:
+        if branch_id and branch_brand(db, branch_id) == "global":
+            return False
+        if user_cup_bonus_off(db, user_id):
+            return False
+        if par_is_intern(db, user_id, branch_id, shift_row):
+            return False
+        if barista_pay_info(db, int(user_id), branch_id=branch_id).get("use_kpi"):
+            return False
+    except Exception as e:
+        logger.warning(f"par_bonus_eligible({user_id}): {e}")
+    return True
+
+
 def par_partner_names(db, rows):
     return [display_name_for(db, int(r["user_id"]), fallback=f"ID {r['user_id']}") for r in rows]
 
@@ -10072,19 +10099,24 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
             dessert_bonus = 0
     except Exception:
         pass
-    # PARALEL: son kapanış — bardak bonusu önce çıkanlarla eşit bölünür.
-    # Stajyer bonusu PAYLAŞMAZ: kapatan stajyerse bölme yok; önce çıkan stajyerler
-    # bölene katılmaz (kasa yine tek kişide — yalnız para bölünmez).
-    _par_rows = [] if (_par_light or par_is_intern(db, user_id, _bid, active)) else [
+    # PARALEL: son kapanış — bardak bonusu, bonusu ALABİLENLER arasında eşit bölünür.
+    # Stajyer / KPI / owner'ın bonusunu kapattığı kişi PAY ALMAZ ve bölene katılmaz
+    # (owner 2026-12-09: «barista ile stajyer çalışıyorsa sadece barista alıyor»).
+    # Kapatan bonus alamıyorsa önce çıkan barista(lar) bonusun TAMAMINI alır.
+    # Kasa yine kapatanda — yalnız para bölünür.
+    _me_ok = par_bonus_eligible(db, user_id, _bid, active)
+    _par_rows = [] if _par_light else [
         _r for _r in par_light_rows(db, active, end_dt)
-        if not par_is_intern(db, int(_r["user_id"]), _bid, _r)]
-    _par_n = (1 + len(_par_rows)) if _par_rows else None
+        if par_bonus_eligible(db, int(_r["user_id"]), _bid, _r)]
+    _par_n = ((1 if _me_ok else 0) + len(_par_rows)) if _par_rows else None
+    if not _par_light and (user_cup_bonus_off(db, user_id) or (_par_rows and not _me_ok)):
+        drinks_bonus = 0          # tek başına stajyer kendi bonusunu almaya devam eder
     if _par_rows:
         for _pr in _par_rows:
             try:
                 _ppi = barista_pay_info(db, int(_pr["user_id"]), branch_id=_bid)
                 _pp = get_caffelito_bonus(db) if _ppi["bonus_system"] == "caffelito" else get_prices(db)
-                _share = 0 if (_ppi["use_kpi"] or branch_brand(db, _bid) == "global") else int(calc_bonus(drinks, _pp) // _par_n)
+                _share = int(calc_bonus(drinks, _pp) // _par_n)
                 # Bonus brüte girmez (kasadan nakit) → vardiya satırındaki pay bilgi amaçlı.
                 db.execute("UPDATE shifts SET bonus=COALESCE(bonus,0)+?, total=COALESCE(total,0)+?, "
                            "par_by=?, par_n=? WHERE id=?",
@@ -11503,6 +11535,34 @@ def _dbon_all(db, brand=None):
         out.append({"id": r["id"], "src": "kassa", "amount": int(r["amount"] or 0), "at": r["at"] or "",
                     "per": str(r["per"] or "")[:7], "bid": r["bid"] or 0, "uid": r["uid"] or 0, "nm": r["nm"] or "?",
                     "brand": None})
+    # Paralel vardiyada kasadan çıkan bonus kimlere bölündü? (owner 2026-12-09: kimin hesabına geçtiği
+    # görünsün). Kapatanın vardiyası (rapora en yakın bitiş, ±6 sa) + o vardiyanın par_by payları.
+    try:
+        _parts = {}
+        for s in db.execute("SELECT par_by, user_id, COALESCE(bonus,0) AS b FROM shifts "
+                            "WHERE par_by IS NOT NULL AND end_time IS NOT NULL").fetchall():
+            _parts.setdefault(int(s["par_by"]), []).append((int(s["user_id"] or 0), int(s["b"] or 0)))
+        if _parts:
+            _sh = {}
+            for s in db.execute("SELECT id, user_id, end_time, COALESCE(bonus,0) AS b FROM shifts "
+                                "WHERE id IN (%s)" % ",".join(str(k) for k in _parts)).fetchall():
+                _sh.setdefault(int(s["user_id"] or 0), []).append(s)
+            for x in out:
+                best = None
+                for s in _sh.get(int(x["uid"] or 0), []):
+                    try:
+                        dd = abs((datetime.fromisoformat(str(x["at"])[:19]) -
+                                  datetime.fromisoformat(str(s["end_time"])[:19])).total_seconds())
+                    except Exception:
+                        continue
+                    if dd <= 6 * 3600 and (best is None or dd < best[0]):
+                        best = (dd, s)
+                if best:
+                    s = best[1]
+                    sp = [(int(x["uid"]), int(s["b"] or 0))] + _parts.get(int(s["id"]), [])
+                    x["split"] = [[display_name_for(db, u, fallback="?"), b] for u, b in sp if b > 0]
+    except Exception as e:
+        logger.warning(f"dbon split: {e}")
     try:
         _withcr = {x["id"] for x in db.execute(
             "SELECT p.id FROM payments p JOIN cashreports c ON c.user_id=p.user_id AND c.created_at=p.paid_at "
@@ -11539,8 +11599,11 @@ def _dbon_all(db, brand=None):
 
 
 def _dbon_row(x):
-    return {"id": x["id"], "src": x["src"], "nm": x["nm"], "amount": x["amount"], "at": x["at"],
-            "per": x["per"], "bid": x["bid"] or 1, "uid": x["uid"]}
+    o = {"id": x["id"], "src": x["src"], "nm": x["nm"], "amount": x["amount"], "at": x["at"],
+         "per": x["per"], "bid": x["bid"] or 1, "uid": x["uid"]}
+    if x.get("split"):
+        o["split"] = x["split"]
+    return o
 
 
 def daily_bonus_report(db, brand=None, recent_months=3):
@@ -12168,7 +12231,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"assist={quote(json.dumps(assist_cfg(db) if role == 'owner' else {}, ensure_ascii=False))}",
         f"prfc={1 if (role == 'owner' and payroll_fc_on(db)) else 0}",
         f"f2s={quote(json.dumps(f2s_view(db, user_id) if role == 'owner' else {}, ensure_ascii=False))}",
-        f"par_intern={1 if par_is_intern(db, user_id, user_branch_id(db, user_id)) else 0}",
+        f"my_cbo={1 if user_cup_bonus_off(db, user_id) else 0}",
+        f"par_intern={0 if par_bonus_eligible(db, user_id, user_branch_id(db, user_id)) else 1}",
         f"ts={ts}",
     ]
     # ── График смен: kaydedilen plan + выходной заявкаları geri gönderilir.
@@ -12517,7 +12581,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             "SELECT user_id, name, username, role, display_name, password, authorized, "
             "COALESCE(archived,0) AS archived, archived_at, COALESCE(branch_id,1) AS branch_id, "
             "salary_cat_id, COALESCE(op_fine_off,0) AS op_fine_off, COALESCE(close_free,0) AS close_free, "
-            "night_mode, COALESCE(pay_daily,0) AS pay_daily, COALESCE(digest_on,0) AS digest_on "
+            "night_mode, COALESCE(pay_daily,0) AS pay_daily, COALESCE(digest_on,0) AS digest_on, "
+            "COALESCE(cup_bonus_off,0) AS cup_bonus_off "
             "FROM users WHERE COALESCE(approved,0)=1 "
             "ORDER BY COALESCE(archived,0), COALESCE(display_name,name)").fetchall()
         baristas = []
@@ -12617,6 +12682,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "opoff": 1 if (b["op_fine_off"] if "op_fine_off" in b.keys() else 0) else 0,
                 "cfree": 1 if (b["close_free"] if "close_free" in b.keys() else 0) else 0,
                 "pday": 1 if (b["pay_daily"] if "pay_daily" in b.keys() else 0) else 0,
+                "cbo": 1 if (b["cup_bonus_off"] if "cup_bonus_off" in b.keys() else 0) else 0,
                 "hb": _hbx, "hx": _hxx,
                 "dgs": 1 if (b["digest_on"] if "digest_on" in b.keys() else 0) else 0,
                 "nmode": (None if ("night_mode" not in b.keys() or b["night_mode"] is None) else int(b["night_mode"])),
@@ -17420,6 +17486,26 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             log_action(db, "gday_set", user.id, user.first_name, None, None, dict(_gcfg, branch_id=_gb))
             context.result = {"ok": True, "gday": gday_state(db, _gb)}
 
+        elif action == "cup_bonus_set":
+            # Kişi başına bardak bonusu aç/kapa (owner 2026-12-09) — kategori ne olursa olsun.
+            # Kapalıyken paralel vardiyada payı yoktur, bonusu напарник(lar) alır.
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                tid = int(data.get("target") or 0)
+            except Exception:
+                tid = 0
+            if not tid or not db.execute("SELECT 1 FROM users WHERE user_id=?", (tid,)).fetchone():
+                context.result = {"ok": False, "error": "Сотрудник не найден."}
+                return
+            _off = 1 if int(data.get("off") or 0) else 0
+            db.execute("UPDATE users SET cup_bonus_off=? WHERE user_id=?", (_off, tid))
+            db.commit()
+            log_action(db, "cup_bonus_set", user.id, user.first_name, tid, display_name_for(db, tid), {"off": _off})
+            context.result = {"ok": True, "off": _off}
+
         elif action == "pay_daily_set":
             # Kişi başına: her kapanışta maaşını kasadan alır (owner 2026-11-29).
             db = get_db()
@@ -19440,7 +19526,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # Bulunamazsa KIRPMA YAPILMAZ — alakasız bir vardiyaya kırpmaktansa
             # istemcinin değerini geçmek yeğdir (istemci sırası düzeltildi,
             # bu katman yalnızca ikinci savunma).
-            if daily_pay > 0:
+            # Klemp her zaman çalışır: kapatanın kendi bonusu 0 olsa bile (stajyer / bonusu kapalı)
+            # önce çıkan напарникların payı bu kasadan elden verilir → daily_pay en az o kadar.
+            if True:
                 try:
                     _ref, _refd = None, None
                     for _r in db.execute(
@@ -19457,18 +19545,23 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         if _dd <= 6 * 3600 and (_refd is None or _dd < _refd):
                             _ref, _refd = _r, _dd
                     if _ref is None:
-                        logger.warning(
-                            f"daily_pay kirpilmadi uid={user.id}: kapanisa yakin vardiya yok "
-                            f"(istemci={daily_pay}) — shift_end gecikmis olabilir")
+                        if daily_pay > 0:
+                            logger.warning(
+                                f"daily_pay kirpilmadi uid={user.id}: kapanisa yakin vardiya yok "
+                                f"(istemci={daily_pay}) — shift_end gecikmis olabilir")
                     else:
                         _earned = int(_ref["b"] or 0)
                         # Paralel: напарникların payı da bu kasadan çıkıyor (elden verilir).
+                        _parsum = 0
                         try:
-                            _earned += int(db.execute(
+                            _parsum = int(db.execute(
                                 "SELECT COALESCE(SUM(bonus),0) FROM shifts WHERE par_by=?",
                                 (int(_ref["id"]),)).fetchone()[0] or 0)
                         except Exception:
                             pass
+                        _earned += _parsum
+                        if daily_pay < _parsum:
+                            daily_pay = _parsum
                         if daily_pay > _earned:
                             logger.warning(
                                 f"daily_pay kirpildi uid={user.id}: istemci={daily_pay} vardiya_bonusu={_earned}")
