@@ -36,6 +36,13 @@ r1 = bot.daily_bonus_report(db, 'caffelito', recent_months=1)
 check(r1['dbon_loaded'] == ['2026-12'] and len(r1['dbon']) == 1 and len(r1['dbon_mo']) == 3, 'payload yalnız son ayların satırları, toplamlar hepsi')
 old = bot.daily_bonus_month(db, 'caffelito', '2026-09')
 check(len(old) == 1 and old[0]['src'] == 'pay' and old[0]['amount'] == 30000, f'eski ay isteğe göre geliyor {old}')
+# Paralel: 08.12 kasasından çıkan 57.300 iki kişiye bölündü → satırda kimin aldığı görünür
+db.execute("INSERT OR REPLACE INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (30,'Karina','barista',1,1,1)")
+_a = db.execute("INSERT INTO shifts (user_id,start_time,end_time,hours,bonus,period,branch_id) VALUES (10,'2026-12-08T12:00:00','2026-12-08T22:55:00',11,28650,'2026-12',1)").lastrowid
+db.execute("INSERT INTO shifts (user_id,start_time,end_time,hours,bonus,period,branch_id,par_by,par_light) VALUES (30,'2026-12-08T12:00:00','2026-12-08T20:00:00',8,28650,'2026-12',1,?,1)", (_a,))
+db.commit()
+_x = [x for x in bot.daily_bonus_report(db, 'caffelito')['dbon'] if x['amount'] == 57300][0]
+check(_x.get('split') == [['Ubay', 28650], ['Karina', 28650]], f"bölüşüm satırda: {_x.get('split')}")
 g = bot.daily_bonus_report(db, 'global')
 check(g['dbon_total'] == 99000, f"Global ayrı ({g['dbon_total']})")
 pl = bot.build_hash_payload(db, 1, 'Boss')
