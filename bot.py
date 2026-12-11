@@ -1357,21 +1357,30 @@ def brand_user_ids(db, brand):
         cur = current_period()
         y, m = int(cur[:4]), int(cur[5:7])
         prev = f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+        # Başka franchise'a bağlı kişi burada YALNIZ hesabı kapanmadıysa görünür: bu franchise'ta
+        # açık vardiyası var ya da bu ay / geçen ay ödenmemiş bakiyesi (alacak veya borç) kalmış.
+        # Parası ödenip kapandıysa listeden düşer (owner 2026-12-11, Suhrob: «bir kere çıktı
+        # zaten, başka çıkmayacak»).
+        cand = set()
         if B:
             ph = ",".join("?" * len(B))
-            for r in db.execute(f"SELECT DISTINCT user_id FROM shifts WHERE period IN (?,?) AND branch_id IN ({ph})",
+            for r in db.execute(f"SELECT DISTINCT user_id FROM shifts WHERE (period IN (?,?) OR end_time IS NULL) "
+                                f"AND start_time IS NOT NULL AND branch_id IN ({ph})",
                                 (cur, prev, *sorted(B))).fetchall():
-                out.add(int(r["user_id"]))
-        # Buradan ayrılmış ama bu ay / geçen ay burada parası (alacak, ödeme, ceza…) olan kişi.
+                cand.add(int(r["user_id"]))
         lim = (datetime.now(TZ).replace(tzinfo=None) - timedelta(days=62)).isoformat()
         for r in db.execute("SELECT DISTINCT user_id FROM brand_moves WHERE from_brand=? AND at>=?",
                             (brand, lim)).fetchall():
-            u = int(r["user_id"])
-            if u in out:
+            cand.add(int(r["user_id"]))
+        for u in cand - out:
+            if B and db.execute(f"SELECT 1 FROM shifts WHERE user_id=? AND end_time IS NULL "
+                                f"AND start_time IS NOT NULL AND branch_id IN ({ph}) LIMIT 1",
+                                (u, *sorted(B))).fetchone():
+                out.add(u)
                 continue
             for per in (cur, prev):
                 sm = calc_summary(db, u, per, brand=brand)
-                if sm["shifts_count"] or sm["net"] or sm["paid"] or sm["fines"] or sm["adjustments"]:
+                if int(sm["net"] or 0) != 0:
                     out.add(u)
                     break
     except Exception as e:
@@ -1667,11 +1676,11 @@ def brand_filter_payload(db, uid, payload):
             v = dict(v)
             v["shifts"] = flist(v.get("shifts") or [])
             v["orders"] = flist(v.get("orders") or [])
-            v["fines"] = flist(v.get("fines") or [])
             if isinstance(v.get("dbon"), list):
                 v["dbon"] = flist(v["dbon"])
-            for kk in ("tips", "pays", "loans"):
-                v[kk] = [x for x in (v.get(kk) or []) if not isinstance(x, dict) or str(x.get("nm") or "") in names]
+            # fines/tips/pays/loans payload'da ZATEN franchise defterinden süzülüyor (_Ledger.row_ok).
+            # Kişi süzgeci burada uygulanmaz: ödenip listeden düşen eski çalışanın bu franchise'taki
+            # ödeme/ceza geçmişi raporlardan kaybolmasın (owner 2026-12-11).
             return v
         if k == "cps" and isinstance(v, dict):
             v = dict(v)

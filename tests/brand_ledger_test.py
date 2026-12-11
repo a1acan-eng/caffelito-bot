@@ -66,10 +66,15 @@ g = card(1, 7)
 check(g['net'] == 250000 and g['h'] == 8 and g['sc'] == 1, f"Global vardiyası yalnız Global'da ({g['net']}, {g['h']})")
 # Owner Caffelito ekranından eski alacağı öder → Caffelito'ya yazılır
 view('caffelito')
+# İki yüzlü kart: alacağı varken Caffelito listesinde görünür, ön yüz kendi franchise'ı (Global)
+c = card(1, 7)
+check(c and c.get('hb') == 'global' and isinstance(c.get('hx'), dict) and c['hx']['sc'] == 1 and c['hx']['h'] == 8,
+      f"Caffelito listesinde Xasanbey: ön yüz Global (hb={c and c.get('hb')}, hx={c and c.get('hx')})")
 act(1, {'action': 'pay', 'target': 7, 'period': per})
 row = db.execute("SELECT amount, brand FROM payments WHERE user_id=7 ORDER BY id DESC LIMIT 1").fetchone()
 check(row['amount'] == 650000 and row['brand'] == 'caffelito', f"Caffelito'dan ödeme: tam Caffelito alacağı, damga caffelito ({tuple(row)})")
-check(card(1, 7)['net'] == 0, 'Caffelito alacağı kapandı')
+check(card(1, 7) is None, "Caffelito alacağı kapandı → Caffelito listesinden düştü (owner 2026-12-11)")
+check(bot.calc_summary(db, 7, per, brand='caffelito')['net'] == 0, 'Caffelito defteri 0')
 view('global')
 check(card(1, 7)['net'] == 250000, 'Global alacağı etkilenmedi')
 # Global ekranından ceza → Global'a yazılır
@@ -81,7 +86,7 @@ act(1, {'action': 'pay', 'target': 7, 'period': per})
 row = db.execute("SELECT amount, brand FROM payments WHERE user_id=7 ORDER BY id DESC LIMIT 1").fetchone()
 check(row['amount'] == 230000 and row['brand'] == 'global', f"Global'dan ödeme yalnız Global alacağı ({tuple(row)})")
 view('caffelito')
-check(card(1, 7)['net'] == 0, 'Caffelito tarafı yine 0')
+check(card(1, 7) is None and bot.calc_summary(db, 7, per, brand='caffelito')['net'] == 0, 'Caffelito tarafı yine 0, listede yok')
 # Süzgeçsiz (bot komutları, eski hesaplar) toplam: tüm kayıtlar
 s = bot.calc_summary(db, 7, per, brand='*')
 check(s['net'] == 0 and s['hours'] == 16, f"toplam defter tutarlı ({s['net']}, {s['hours']})")
@@ -89,11 +94,6 @@ check(s['net'] == 0 and s['hours'] == 16, f"toplam defter tutarlı ({s['net']}, 
 P = pay(7)
 sm = P.get('summary') or {}
 check(isinstance(sm, dict) and sm.get('hours') == 8, f"barista: kendi özeti yalnız Global ({sm.get('hours') if isinstance(sm, dict) else sm})")
-# İki yüzlü kart: Caffelito listesinde Global çalışanının kartı kendi franchise'ının hesabını taşır
-view('caffelito')
-c = card(1, 7)
-check(c.get('hb') == 'global' and isinstance(c.get('hx'), dict) and c['hx']['sc'] == 1 and c['hx']['h'] == 8,
-      f"Caffelito listesinde Xasanbey: ön yüz Global (hb={c.get('hb')}, hx={c.get('hx')})")
 view('global')
 check(card(1, 7).get('hb') is None, 'Global listesinde kendi franchise\'ı — tek yüz')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)

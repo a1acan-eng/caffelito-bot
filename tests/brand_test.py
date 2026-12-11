@@ -36,7 +36,7 @@ for u, b in ((6, 1), (12, 3)):
     st = now - timedelta(hours=10)
     if st.month != now.month:
         st = now.replace(day=1, hour=0, minute=1, second=0, microsecond=0)
-    db.execute("INSERT INTO shifts (user_id,hours,total,date,period,created_at,start_time,end_time,branch_id,shift_role,rate) VALUES (?,8,96000,?,?,?,?,?,?,'barista',12000)",
+    db.execute("INSERT INTO shifts (user_id,hours,total,hourly_pay,date,period,created_at,start_time,end_time,branch_id,shift_role,rate) VALUES (?,8,96000,96000,?,?,?,?,?,?,'barista',12000)",
                (u, st.strftime('%Y-%m-%d'), st.strftime('%Y-%m'), st.isoformat(), st.isoformat(), (st + timedelta(hours=8)).isoformat(), b))
 db.commit()
 # önce: franchise ayarlanmamış → hepsi caffelito
