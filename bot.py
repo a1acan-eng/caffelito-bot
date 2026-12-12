@@ -1175,6 +1175,12 @@ def get_db():
         db.execute("ALTER TABLE salary_categories ADD COLUMN reserve_on INTEGER DEFAULT 1")
     except sqlite3.OperationalError:
         pass
+    # Kategori: birlikte çalışınca bardak bonusundan pay alır mı (owner 2026-12-12). 0 = yalnız
+    # tek başına çalışınca bonus alır; birlikte çalışınca bonusun tamamı напарникa.
+    try:
+        db.execute("ALTER TABLE salary_categories ADD COLUMN pair_bonus INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass
     # Kategori bazında otomatik gecikme cezası (owner 2026-10-04): 0 = bu kategoriye kesilmez.
     try:
         db.execute("ALTER TABLE salary_categories ADD COLUMN op_fine_on INTEGER DEFAULT 1")
@@ -1808,6 +1814,7 @@ def get_salary_categories(db, only_active=False):
          "COALESCE(adv_shift_h,0) AS adv_shift_h,"
          "COALESCE(reserve_on,1) AS reserve_on,"
          "COALESCE(op_fine_on,1) AS op_fine_on,"
+         "COALESCE(pair_bonus,1) AS pair_bonus,"
          "COALESCE(intern_days,0) AS intern_days,"
          "active,sort_order,brand "
          "FROM salary_categories")
@@ -9845,7 +9852,8 @@ def par_is_intern(db, user_id, branch_id=None, shift_row=None):
 
 
 def user_cup_bonus_off(db, uid):
-    """Owner bu kişinin bardak bonusunu kapattı mı? (owner 2026-12-09, kategori ne olursa olsun)"""
+    """Owner bu kişiyi «bonusu bölmez» yaptı mı? (owner 2026-12-12) Birlikte çalışınca pay almaz,
+    bonusun tamamı напарникa gider; TEK BAŞINA çalışınca kendi bonusunu alır."""
     try:
         r = db.execute("SELECT COALESCE(cup_bonus_off,0) AS o FROM users WHERE user_id=?", (int(uid),)).fetchone()
         return bool(r and int(r["o"] or 0))
@@ -9854,20 +9862,36 @@ def user_cup_bonus_off(db, uid):
 
 
 def shift_cup_bonus_off(db, sh):
-    """Bu vardiyada bardak bonusu kapalı mı? Kapanışta dondurulan `cbo` varsa o —
-    sonradan anahtar değişse de eski vardiyanın hesabı değişmez. Yoksa (eski kayıt /
-    henüz kapanmamış) kişinin şu anki ayarı."""
+    """Bu vardiyanın bardak bonusu kapanışta «birlikte çalıştı, bonus напарникa gitti» diye
+    sıfırlandı mı? (shifts.cbo, kapanışta dondurulur.) Sonradan girilen/düzeltilen rapor
+    bonusu geri getirmesin. Tek başına kapanan vardiyada 0 — bonus her zamanki gibi."""
     try:
         if sh is None:
             return False
         v = sh["cbo"] if "cbo" in sh.keys() else None
-        if v is not None:
-            return bool(int(v))
-        if sh["end_time"]:
-            return False      # anahtar yokken kapanmış eski vardiya — bonus vardı
-        return user_cup_bonus_off(db, int(sh["user_id"]))
+        return bool(int(v)) if v is not None else False
     except Exception:
         return False
+
+
+def cat_pair_bonus(db, user_id, branch_id=None, shift_row=None):
+    """Kişinin kategorisi birlikte çalışınca bonustan pay almaya izin veriyor mu?
+    Vardiyanın snapshot kategorisi (cat_id) varsa o, yoksa güncel kategori."""
+    try:
+        cid = None
+        try:
+            if shift_row is not None and "cat_id" in shift_row.keys():
+                cid = shift_row["cat_id"]
+        except Exception:
+            cid = None
+        if not cid:
+            cid = barista_pay_info(db, int(user_id), branch_id=branch_id).get("cat_id")
+        if not cid:
+            return True
+        r = db.execute("SELECT COALESCE(pair_bonus,1) AS p FROM salary_categories WHERE id=?", (int(cid),)).fetchone()
+        return not (r and int(r["p"]) == 0)
+    except Exception:
+        return True
 
 
 def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
@@ -9878,6 +9902,8 @@ def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
         if branch_id and branch_brand(db, branch_id) == "global":
             return False
         if user_cup_bonus_off(db, user_id):
+            return False
+        if not cat_pair_bonus(db, user_id, branch_id, shift_row):
             return False
         if par_is_intern(db, user_id, branch_id, shift_row):
             return False
@@ -10138,8 +10164,11 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
         _r for _r in par_light_rows(db, active, end_dt)
         if par_bonus_eligible(db, int(_r["user_id"]), _bid, _r)]
     _par_n = ((1 if _me_ok else 0) + len(_par_rows)) if _par_rows else None
-    if not _par_light and (user_cup_bonus_off(db, user_id) or (_par_rows and not _me_ok)):
-        drinks_bonus = 0          # tek başına stajyer kendi bonusunu almaya devam eder
+    # Bonus YALNIZ birlikte çalışılınca kesilir: «bonusu bölmez» kişi (owner 2026-12-12, Karina:
+    # «sadece kendisi çıktığında alabilsin») ve stajyer tek başına kapatınca kendi bonusunu alır.
+    _pair_cut = bool(not _par_light and _par_rows and not _me_ok)
+    if _pair_cut:
+        drinks_bonus = 0
     if _par_rows:
         for _pr in _par_rows:
             try:
@@ -10193,7 +10222,7 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
          _np["h"], _np["k"], _np["pay"], json.dumps(_ncfg, ensure_ascii=False),
          _pay_end.isoformat() if _pay_end else None, _pay_by,
          _pay_from.isoformat() if _pay_from else None,
-         1 if user_cup_bonus_off(db, user_id) else 0,
+         1 if _pair_cut else 0,
          active["id"]))
     if _pay_end:
         log_action(db, "pay_capped", 0, "Nero", int(user_id), display_name_for(db, user_id, fallback="?"),
@@ -15601,7 +15630,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             note = data.get("note", "")
             _pi = barista_pay_info(db, user.id)
             _bp = get_caffelito_bonus(db) if _pi["bonus_system"] == "caffelito" else get_prices(db)
-            bonus = 0 if (_pi["use_kpi"] or user_cup_bonus_off(db, user.id)) else calc_bonus(drinks, _bp)
+            bonus = 0 if _pi["use_kpi"] else calc_bonus(drinks, _bp)
             hourly_pay = int(hours * int(_pi["rate"]))
             total = hourly_pay + bonus
             period = current_period()
@@ -21866,7 +21895,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
         # ═══ RESERVE — owner işlemleri (hepsi günlüğe: eski → yeni) ═══
         elif action in ("reserve_cfg_set", "reserve_start", "reserve_stop", "reserve_user_set",
                         "reserve_settle_open", "reserve_settle_done", "salcat_reserve", "salcat_opfine",
-                        "salcat_intern"):
+                        "salcat_intern", "salcat_pairbonus"):
             db = get_db()
             if get_role(db, user.id) != "owner":
                 await update.message.reply_text("❌ Только владелец.")
@@ -21972,6 +22001,20 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 db.commit()
                 log_action(db, "salcat_intern", user.id, user.first_name, None, _c["name"],
                            {"id": _cid, "days": f"{int(_c['d'])} → {_dd}"})
+            elif action == "salcat_pairbonus":
+                try:
+                    _cid = int(data.get("id") or 0)
+                    _on = 1 if int(data.get("on") or 0) else 0
+                except Exception:
+                    _cid, _on = 0, 1
+                _c = db.execute("SELECT name, COALESCE(pair_bonus,1) AS o FROM salary_categories WHERE id=?", (_cid,)).fetchone()
+                if not _c:
+                    await update.message.reply_text("❌ Категория не найдена.")
+                    return
+                db.execute("UPDATE salary_categories SET pair_bonus=? WHERE id=?", (_on, _cid))
+                db.commit()
+                log_action(db, "salcat_pairbonus", user.id, user.first_name, None, _c["name"],
+                           {"id": _cid, "on": f"{int(_c['o'])} → {_on}"})
             elif action == "salcat_opfine":
                 try:
                     _cid = int(data.get("id") or 0)
