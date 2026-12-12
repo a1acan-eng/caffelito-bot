@@ -9845,7 +9845,8 @@ def par_is_intern(db, user_id, branch_id=None, shift_row=None):
 
 
 def user_cup_bonus_off(db, uid):
-    """Owner bu kişinin bardak bonusunu kapattı mı? (owner 2026-12-09, kategori ne olursa olsun)"""
+    """Owner bu kişiyi «bonusu bölmez» yaptı mı? (owner 2026-12-12) Birlikte çalışınca pay almaz,
+    bonusun tamamı напарникa gider; TEK BAŞINA çalışınca kendi bonusunu alır."""
     try:
         r = db.execute("SELECT COALESCE(cup_bonus_off,0) AS o FROM users WHERE user_id=?", (int(uid),)).fetchone()
         return bool(r and int(r["o"] or 0))
@@ -9854,18 +9855,14 @@ def user_cup_bonus_off(db, uid):
 
 
 def shift_cup_bonus_off(db, sh):
-    """Bu vardiyada bardak bonusu kapalı mı? Kapanışta dondurulan `cbo` varsa o —
-    sonradan anahtar değişse de eski vardiyanın hesabı değişmez. Yoksa (eski kayıt /
-    henüz kapanmamış) kişinin şu anki ayarı."""
+    """Bu vardiyanın bardak bonusu kapanışta «birlikte çalıştı, bonus напарникa gitti» diye
+    sıfırlandı mı? (shifts.cbo, kapanışta dondurulur.) Sonradan girilen/düzeltilen rapor
+    bonusu geri getirmesin. Tek başına kapanan vardiyada 0 — bonus her zamanki gibi."""
     try:
         if sh is None:
             return False
         v = sh["cbo"] if "cbo" in sh.keys() else None
-        if v is not None:
-            return bool(int(v))
-        if sh["end_time"]:
-            return False      # anahtar yokken kapanmış eski vardiya — bonus vardı
-        return user_cup_bonus_off(db, int(sh["user_id"]))
+        return bool(int(v)) if v is not None else False
     except Exception:
         return False
 
@@ -10138,8 +10135,11 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
         _r for _r in par_light_rows(db, active, end_dt)
         if par_bonus_eligible(db, int(_r["user_id"]), _bid, _r)]
     _par_n = ((1 if _me_ok else 0) + len(_par_rows)) if _par_rows else None
-    if not _par_light and (user_cup_bonus_off(db, user_id) or (_par_rows and not _me_ok)):
-        drinks_bonus = 0          # tek başına stajyer kendi bonusunu almaya devam eder
+    # Bonus YALNIZ birlikte çalışılınca kesilir: «bonusu bölmez» kişi (owner 2026-12-12, Karina:
+    # «sadece kendisi çıktığında alabilsin») ve stajyer tek başına kapatınca kendi bonusunu alır.
+    _pair_cut = bool(not _par_light and _par_rows and not _me_ok)
+    if _pair_cut:
+        drinks_bonus = 0
     if _par_rows:
         for _pr in _par_rows:
             try:
@@ -10193,7 +10193,7 @@ def end_shift(db, user_id, drinks, note="", desserts=None, custom_end=None):
          _np["h"], _np["k"], _np["pay"], json.dumps(_ncfg, ensure_ascii=False),
          _pay_end.isoformat() if _pay_end else None, _pay_by,
          _pay_from.isoformat() if _pay_from else None,
-         1 if user_cup_bonus_off(db, user_id) else 0,
+         1 if _pair_cut else 0,
          active["id"]))
     if _pay_end:
         log_action(db, "pay_capped", 0, "Nero", int(user_id), display_name_for(db, user_id, fallback="?"),
@@ -15601,7 +15601,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             note = data.get("note", "")
             _pi = barista_pay_info(db, user.id)
             _bp = get_caffelito_bonus(db) if _pi["bonus_system"] == "caffelito" else get_prices(db)
-            bonus = 0 if (_pi["use_kpi"] or user_cup_bonus_off(db, user.id)) else calc_bonus(drinks, _bp)
+            bonus = 0 if _pi["use_kpi"] else calc_bonus(drinks, _bp)
             hourly_pay = int(hours * int(_pi["rate"]))
             total = hourly_pay + bonus
             period = current_period()
