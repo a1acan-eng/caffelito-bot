@@ -1175,6 +1175,12 @@ def get_db():
         db.execute("ALTER TABLE salary_categories ADD COLUMN reserve_on INTEGER DEFAULT 1")
     except sqlite3.OperationalError:
         pass
+    # Kategori: birlikte çalışınca bardak bonusundan pay alır mı (owner 2026-12-12). 0 = yalnız
+    # tek başına çalışınca bonus alır; birlikte çalışınca bonusun tamamı напарникa.
+    try:
+        db.execute("ALTER TABLE salary_categories ADD COLUMN pair_bonus INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass
     # Kategori bazında otomatik gecikme cezası (owner 2026-10-04): 0 = bu kategoriye kesilmez.
     try:
         db.execute("ALTER TABLE salary_categories ADD COLUMN op_fine_on INTEGER DEFAULT 1")
@@ -1808,6 +1814,7 @@ def get_salary_categories(db, only_active=False):
          "COALESCE(adv_shift_h,0) AS adv_shift_h,"
          "COALESCE(reserve_on,1) AS reserve_on,"
          "COALESCE(op_fine_on,1) AS op_fine_on,"
+         "COALESCE(pair_bonus,1) AS pair_bonus,"
          "COALESCE(intern_days,0) AS intern_days,"
          "active,sort_order,brand "
          "FROM salary_categories")
@@ -9867,6 +9874,26 @@ def shift_cup_bonus_off(db, sh):
         return False
 
 
+def cat_pair_bonus(db, user_id, branch_id=None, shift_row=None):
+    """Kişinin kategorisi birlikte çalışınca bonustan pay almaya izin veriyor mu?
+    Vardiyanın snapshot kategorisi (cat_id) varsa o, yoksa güncel kategori."""
+    try:
+        cid = None
+        try:
+            if shift_row is not None and "cat_id" in shift_row.keys():
+                cid = shift_row["cat_id"]
+        except Exception:
+            cid = None
+        if not cid:
+            cid = barista_pay_info(db, int(user_id), branch_id=branch_id).get("cat_id")
+        if not cid:
+            return True
+        r = db.execute("SELECT COALESCE(pair_bonus,1) AS p FROM salary_categories WHERE id=?", (int(cid),)).fetchone()
+        return not (r and int(r["p"]) == 0)
+    except Exception:
+        return True
+
+
 def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
     """Paralel vardiyada bardak bonusundan PAY ALIR mı? Stajyer, KPI kategorisi,
     owner'ın bonusunu kapattığı kişi ve Global almaz — onların payı bölene de
@@ -9875,6 +9902,8 @@ def par_bonus_eligible(db, user_id, branch_id=None, shift_row=None):
         if branch_id and branch_brand(db, branch_id) == "global":
             return False
         if user_cup_bonus_off(db, user_id):
+            return False
+        if not cat_pair_bonus(db, user_id, branch_id, shift_row):
             return False
         if par_is_intern(db, user_id, branch_id, shift_row):
             return False
@@ -21866,7 +21895,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
         # ═══ RESERVE — owner işlemleri (hepsi günlüğe: eski → yeni) ═══
         elif action in ("reserve_cfg_set", "reserve_start", "reserve_stop", "reserve_user_set",
                         "reserve_settle_open", "reserve_settle_done", "salcat_reserve", "salcat_opfine",
-                        "salcat_intern"):
+                        "salcat_intern", "salcat_pairbonus"):
             db = get_db()
             if get_role(db, user.id) != "owner":
                 await update.message.reply_text("❌ Только владелец.")
@@ -21972,6 +22001,20 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 db.commit()
                 log_action(db, "salcat_intern", user.id, user.first_name, None, _c["name"],
                            {"id": _cid, "days": f"{int(_c['d'])} → {_dd}"})
+            elif action == "salcat_pairbonus":
+                try:
+                    _cid = int(data.get("id") or 0)
+                    _on = 1 if int(data.get("on") or 0) else 0
+                except Exception:
+                    _cid, _on = 0, 1
+                _c = db.execute("SELECT name, COALESCE(pair_bonus,1) AS o FROM salary_categories WHERE id=?", (_cid,)).fetchone()
+                if not _c:
+                    await update.message.reply_text("❌ Категория не найдена.")
+                    return
+                db.execute("UPDATE salary_categories SET pair_bonus=? WHERE id=?", (_on, _cid))
+                db.commit()
+                log_action(db, "salcat_pairbonus", user.id, user.first_name, None, _c["name"],
+                           {"id": _cid, "on": f"{int(_c['o'])} → {_on}"})
             elif action == "salcat_opfine":
                 try:
                     _cid = int(data.get("id") or 0)
