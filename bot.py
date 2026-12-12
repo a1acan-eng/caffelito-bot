@@ -11,12 +11,13 @@ from aiohttp import web  # Yol B: Mini App'i + API'yi sunan HTTP sunucusu
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
     WebAppInfo, BotCommand, BotCommandScopeChat, BotCommandScopeDefault,
+    BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats, BotCommandScopeAllChatAdministrators,
     MenuButtonCommands, MenuButtonWebApp, MenuButtonDefault,
     KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, ChatPermissions,
 )
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    ContextTypes, MessageHandler, ChatMemberHandler, filters
+    ContextTypes, MessageHandler, ChatMemberHandler, filters, ApplicationHandlerStop
 )
 from telegram.ext import ExtBot
 from telegram.request import HTTPXRequest
@@ -23840,6 +23841,34 @@ def bind_group_to_branch(db, context, branch_id, chat_id):
     db.commit()
 
 
+# Grupta çalışmasına izin verilen komutlar (grup kurulumu). Gerisi grupta CEVAPSIZ kalır:
+# komut mesajı silinir (bot yetkiliyse), kişiye özelden «личка» notu gider.
+GROUP_OK_COMMANDS = {"setgroup", "chatid"}
+
+
+async def group_command_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Grupta kişisel komut (/zarplata, /whoami, /start…) cevaplanmaz — maaş grupta görünmesin."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat or chat.type not in ("group", "supergroup"):
+        return
+    cmd = (msg.text or "").split()[0][1:].split("@")[0].lower() if (msg.text or "").startswith("/") else ""
+    if not cmd or cmd in GROUP_OK_COMMANDS:
+        return
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    u = update.effective_user
+    if u:
+        try:
+            await context.bot.send_message(
+                u.id, f"🔒 /{cmd} работает только здесь, в личном чате с ботом — в группе он не отвечает.")
+        except Exception:
+            pass
+    raise ApplicationHandlerStop
+
+
 async def cmd_setgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Grubu bir şubeye bağla — grupta /setgroup yaz, çıkan butonlardan şube seç."""
     chat = update.effective_chat
@@ -24698,8 +24727,15 @@ def dup_report_merge(db, days=7):
 
 
 async def setup_commands(app):
-    """Default komut listesi — barista minimali. Owner'lar per-chat override alır."""
-    await app.bot.set_my_commands(BARISTA_COMMANDS, scope=BotCommandScopeDefault())
+    """Komut listesi YALNIZ özel sohbette (barista minimali; owner'lar per-chat override alır).
+    Gruplarda «/» menüsü boş: /zarplata gibi kişisel komutlar grupta görünmesin, basılınca
+    herkesin önüne maaş düşmesin (owner 2026-12-12)."""
+    try:
+        await app.bot.set_my_commands(BARISTA_COMMANDS, scope=BotCommandScopeAllPrivateChats())
+        for _sc in (BotCommandScopeDefault(), BotCommandScopeAllGroupChats(), BotCommandScopeAllChatAdministrators()):
+            await app.bot.delete_my_commands(scope=_sc)
+    except Exception as e:
+        logger.warning(f"setup_commands scope: {e}")
     # Yinelenen (sonradan girilmiş) raporları asıl raporla birleştir + grup mesajını düzelt.
     try:
         _dbm = get_db()
@@ -26527,6 +26563,7 @@ def main():
                     request=HTTPXRequest(connection_pool_size=256),
                     get_updates_request=HTTPXRequest(connection_pool_size=1))
     app = Application.builder().bot(_nbot).post_init(setup_commands).build()
+    app.add_handler(MessageHandler(filters.COMMAND & filters.ChatType.GROUPS, group_command_guard), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("zakaz", cmd_order))
     app.add_handler(CommandHandler("zadachi", cmd_gorev))
