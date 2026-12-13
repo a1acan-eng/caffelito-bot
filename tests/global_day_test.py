@@ -150,7 +150,10 @@ db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,star
            "VALUES (30,0,'{}',?,?,?,?,3,'barista',25000)", (_s30.strftime('%Y-%m-%d'), _s30.strftime('%Y-%m'), _s30.isoformat(), _s30.isoformat()))
 db.execute("UPDATE shifts SET end_time=? WHERE end_time IS NULL AND user_id!=30 AND branch_id=3", (now.isoformat(),))
 db.commit()
+SENT.clear()
 act(30, {'action': 'shift_end', 'drinks': {}, 'light': 1, 'note': ''})
+_cl = [m for m in SENT if (m or '').startswith('🔴') and 'закрыл(а) смену' in m]
+check(_cl and not any('Зарплата' in m or '100.000' in m for m in _cl), f'gruptaki kapanış mesajında maaş yok (owner 2026-12-13) {_cl}')
 _r30 = db.execute("SELECT end_time, hourly_pay FROM shifts WHERE user_id=30").fetchone()
 check(_r30['end_time'] is not None and int(_r30['hourly_pay']) == 100000, f"Global tek başına kapanış: kapandı, 4 saat = 100.000 ({tuple(_r30)})")
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
