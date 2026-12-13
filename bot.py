@@ -15557,7 +15557,10 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                             _g_sal = None
                     if _g_sal is not None:
                         # Global: kişisel kapanış — bardak/kasa günde bir kez «Закрыть сутки» ile.
-                        gtext += f"\n💵 Зарплата из кассы: <b>{fmt_sum(int(_g_sal['amount'] or 0))} сум</b>"
+                        # Maaş tutarı grupta GÖSTERİLMEZ (owner 2026-12-13: «onlar kendileri yazıyor»);
+                        # kayıt Nero'da (Выплачено) duruyor.
+                        if REPORT_SHOW_SALARY:
+                            gtext += f"\n💵 Зарплата из кассы: <b>{fmt_sum(int(_g_sal['amount'] or 0))} сум</b>"
                     elif _is_asst:
                         gtext += f"\n👤 Ассистент / стажёр"
                     elif _sh_light:
