@@ -1294,6 +1294,10 @@ MODULE_ACTIONS = {
 }
 
 
+# «Авансы» modülü kapalıyken de OWNER'ın yapabildikleri (çalışan isteği yok, ama owner verir).
+ADV_OWNER_ACTIONS = {"adv_grant", "adv_instant", "adv_manual", "loan_grant"}
+
+
 def brand_mods(db, brand):
     brand = brand if brand in BRANDS else BRAND_DEFAULT
     m = dict(MODULE_DEFAULTS.get(brand, MODULE_DEFAULTS["caffelito"]))
@@ -14644,6 +14648,10 @@ async def handle_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         _act0 = (json.loads(update.effective_message.web_app_data.data) or {}).get("action") or ""
         _mk = action_module(_act0)
+        # «Авансы» kapalıyken yalnız ÇALIŞANLAR istek atamaz; owner avansı kendisi verebilir
+        # (owner 2026-12-13: «kapattığımda ben verebileyim istediğim zaman»).
+        if _mk == "adv" and _act0 in ADV_OWNER_ACTIONS and get_role(get_db(), update.effective_user.id) == "owner":
+            _mk = None
         if _mk and _lb and not mod_on(get_db(), _lb, _mk):
             _msg0 = f"⛔ «{MODULES[_mk]}» выключено в {BRANDS.get(_lb, _lb)}."
             context.result = {"ok": False, "error": _msg0, "mod_off": _mk}

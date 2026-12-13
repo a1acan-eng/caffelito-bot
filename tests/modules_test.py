@@ -67,4 +67,18 @@ act(1, {'action': 'mods_set', 'brand': 'caffelito', 'key': 'fines', 'on': 1})
 check(bot.mod_on(db, 'caffelito', 'fines'), 'tekrar açıldı')
 # Veri silinmez: Global cezası yerinde
 check(db.execute("SELECT COUNT(*) FROM fines WHERE user_id=7").fetchone()[0] == 1, 'kapatmak eski kayıtları silmez')
+# «Авансы» kapalı (owner 2026-12-13): çalışan istek atamaz, owner avansı KENDİSİ verir
+act(1, {'action': 'mods_set', 'brand': 'caffelito', 'key': 'adv', 'on': 0})
+r = act(5, {'action': 'adv_request', 'amount': 200000})
+check(r and r.get('mod_off') == 'adv', f'avans kapalı: çalışan isteği reddedildi ({r})')
+_n0 = db.execute("SELECT COUNT(*) FROM advances WHERE user_id=5").fetchone()[0]
+act(1, {'action': 'adv_manual', 'target': 5, 'amount': 500000, 'n': 1, 'step': 10, 'note': 'Хасан'})
+check(db.execute("SELECT COUNT(*) FROM advances WHERE user_id=5").fetchone()[0] == _n0 + 1, 'avans kapalı: owner özel avansı gerçekten verdi')
+for _a in ('adv_instant', 'adv_grant', 'loan_grant'):
+    r = act(1, {'action': _a, 'target': 5, 'amount': 100000, 'n': 1, 'step': 10})
+    check(not (r and r.get('mod_off')), f'avans kapalı: owner «{_a}» kapıdan geçti ({r})')
+r = act(5, {'action': 'adv_manual', 'target': 5, 'amount': 100000, 'n': 1, 'step': 10})
+check(r and r.get('mod_off') == 'adv', 'avans kapalı: çalışan owner işlemini de yapamaz')
+check(pay(5)['mods']['adv'] == 0, 'çalışanın ekranında avans kapalı')
+act(1, {'action': 'mods_set', 'brand': 'caffelito', 'key': 'adv', 'on': 1})
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
