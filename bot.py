@@ -15904,19 +15904,31 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     f"Сумма: -{fmt_sum(per_target)} сум\n"
                     f"Причина: {reason}" + tail)
             # ── GRUP BİLDİRİMİ (штраф) — eskiden YOKTU: ceza sadece kişiye DM gidiyordu ──
-            if group_id and sent_to:
-                try:
-                    from html import escape as esc_html
-                    _who = ", ".join(esc_html(display_name_for(db, t["user_id"], fallback="?")) for t in sent_to)
-                    gtext = (f"⚠️ <b>ШТРАФ</b>\n"
-                             f"👤 {_who}\n"
-                             f"💸 -{fmt_sum(per_target)} сум"
-                             + (f" × {len(sent_to)} чел." if (split_eff and len(sent_to) > 1) else "") + "\n"
-                             f"📝 {esc_html(reason)}\n"
-                             f"👮 {esc_html(shown)}")
-                    await context.bot.send_message(chat_id=int(group_id), text=gtext, parse_mode="HTML")
-                except Exception as e:
-                    logger.exception(f"GROUP FORWARD FAILED (group_id={group_id}): {e}")
+            # Ceza, CEZAYI YİYEN KİŞİNİN şube grubuna gider (açık vardiyası / ev şubesi) — owner'ın
+            # o an hangi şubede olduğuna değil (owner 2026-12-14: «gruba gelsin, örnek olsun»).
+            # Farklı şubelerden kişiler → her şubenin grubuna kendi kişileri.
+            if sent_to:
+                from html import escape as esc_html
+                _by_g = {}
+                for _t in sent_to:
+                    try:
+                        _g = resolve_group_id(db, int(_t["user_id"]), context) or group_id
+                    except Exception:
+                        _g = group_id
+                    if _g:
+                        _by_g.setdefault(str(_g), []).append(_t)
+                for _g, _ts in _by_g.items():
+                    try:
+                        _who = ", ".join(esc_html(display_name_for(db, t["user_id"], fallback="?")) for t in _ts)
+                        gtext = (f"⚠️ <b>ШТРАФ</b>\n"
+                                 f"👤 {_who}\n"
+                                 f"💸 -{fmt_sum(per_target)} сум"
+                                 + (f" × {len(_ts)} чел." if (split_eff and len(_ts) > 1) else "") + "\n"
+                                 f"📝 {esc_html(reason)}\n"
+                                 f"👮 {esc_html(shown)}")
+                        await context.bot.send_message(chat_id=int(_g), text=gtext, parse_mode="HTML")
+                    except Exception as e:
+                        logger.exception(f"GROUP FORWARD FAILED (fine group_id={_g}): {e}")
 
         elif action == "pay":
             db = get_db()
