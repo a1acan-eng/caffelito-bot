@@ -15563,11 +15563,12 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                                                 (int(sh["id"]), SHIFT_PAY_KIND)).fetchone()
                         except Exception:
                             _g_sal = None
-                    if _g_sal is not None:
-                        # Global: kişisel kapanış — bardak/kasa günde bir kez «Закрыть сутки» ile.
+                    if _g_sal is not None or branch_brand(db, sh["branch_id"]) == "global":
+                        # Global: kişisel kapanış — yalnız saat. Bardak/kasa satırları (Напитки/Продажи)
+                        # Global'de hiç yazılmaz (owner 2026-12-19: «0 шт / 0 сум» karışıklık yaratıyordu).
                         # Maaş tutarı grupta GÖSTERİLMEZ (owner 2026-12-13: «onlar kendileri yazıyor»);
                         # kayıt Nero'da (Выплачено) duruyor.
-                        if REPORT_SHOW_SALARY:
+                        if REPORT_SHOW_SALARY and _g_sal is not None:
                             gtext += f"\n💵 Зарплата из кассы: <b>{fmt_sum(int(_g_sal['amount'] or 0))} сум</b>"
                     elif _is_asst:
                         gtext += f"\n👤 Ассистент / стажёр"
