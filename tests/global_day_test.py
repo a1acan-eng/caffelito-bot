@@ -153,7 +153,17 @@ db.commit()
 SENT.clear()
 act(30, {'action': 'shift_end', 'drinks': {}, 'light': 1, 'note': ''})
 _cl = [m for m in SENT if (m or '').startswith('🔴') and 'закрыл(а) смену' in m]
-check(_cl and not any('Зарплата' in m or '100.000' in m for m in _cl), f'gruptaki kapanış mesajında maaş yok (owner 2026-12-13) {_cl}')
+check(_cl and not any('Зарплата' in m or '100.000' in m or 'Напитки' in m or 'Продажи' in m for m in _cl), f'gruptaki kapanış mesajında maaş yok (owner 2026-12-13) {_cl}')
 _r30 = db.execute("SELECT end_time, hourly_pay FROM shifts WHERE user_id=30").fetchone()
 check(_r30['end_time'] is not None and int(_r30['hourly_pay']) == 100000, f"Global tek başına kapanış: kapandı, 4 saat = 100.000 ({tuple(_r30)})")
+# Global: maaş kaydı olmayan (0 dakikalık) kapanışta da «Напитки/Продажи» yazılmaz (owner 2026-12-19)
+_s31 = now.replace(microsecond=0)
+db.execute("INSERT INTO users (user_id,name,role,approved,authorized,branch_id) VALUES (31,'Zero','barista',1,1,3)")
+db.execute("INSERT INTO shifts (user_id,hours,drinks,date,period,created_at,start_time,branch_id,shift_role,rate) "
+           "VALUES (31,0,'{}',?,?,?,?,3,'barista',25000)", (_s31.strftime('%Y-%m-%d'), _s31.strftime('%Y-%m'), _s31.isoformat(), _s31.isoformat()))
+db.commit()
+SENT.clear()
+act(31, {'action': 'shift_end', 'drinks': {}, 'light': 1, 'note': ''})
+_cl0 = [m for m in SENT if (m or '').startswith('🔴') and 'закрыл(а) смену' in m]
+check(_cl0 and not any('Напитки' in m or 'Продажи' in m for m in _cl0), f'0 dakikalık Global kapanışında bardak satırı yok {_cl0}')
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
