@@ -910,7 +910,7 @@ def get_db():
     # Her kapanışta maaşını kasadan alır (owner 2026-11-29) — kişi başına aç/kapa.
     for _tb, _col in (("users", "pay_daily INTEGER DEFAULT 0"), ("payments", "shift_id INTEGER"),
                       ("salary_categories", "brand TEXT"), ("cashreports", "day_close INTEGER DEFAULT 0"),
-                      ("users", "digest_on INTEGER DEFAULT 0"), ("users", "cup_bonus_off INTEGER DEFAULT 0"),
+                      ("users", "digest_on INTEGER DEFAULT 0"), ("users", "cup_bonus_off INTEGER DEFAULT 0"), ("users", "dual_brand INTEGER DEFAULT 0"),
                       ("payments", "cr_id INTEGER"), ("cashreports", "salary_out INTEGER DEFAULT 0")):
         try:
             db.execute(f"ALTER TABLE {_tb} ADD COLUMN {_col}")
@@ -1341,9 +1341,27 @@ def user_home_brand(db, uid):
         return BRAND_DEFAULT
 
 
-def view_brand(db, uid):
-    """Ekranda hangi franchise görünüyor: owner → seçtiği (meta), diğerleri → kendi franchise'ı."""
+def user_dual(db, uid):
+    """İki franchise'ta da çalışır mı (owner 2026-12-19, Hasan: Caffelito ↔ Global)."""
     try:
+        r = db.execute("SELECT COALESCE(dual_brand,0) AS d FROM users WHERE user_id=?", (int(uid),)).fetchone()
+        return bool(r and int(r["d"] or 0))
+    except Exception:
+        return False
+
+
+def view_brand(db, uid):
+    """Ekranda hangi franchise görünüyor: owner ve «iki franchise» çalışanı → seçtiği (meta),
+    diğerleri → kendi franchise'ı. İki franchise çalışanının AÇIK vardiyası varsa o vardiyanın
+    franchise'ı (ekran açık vardiyayla çelişmesin)."""
+    try:
+        if get_role(db, uid) != "owner" and user_dual(db, uid):
+            a = get_active_shift(db, int(uid))
+            if a and a["branch_id"]:
+                return branch_brand(db, a["branch_id"])
+            r = db.execute("SELECT val FROM meta WHERE k=?", (f"brand_view_{int(uid)}",)).fetchone()
+            b = (r["val"] if r else "") or ""
+            return b if b in BRANDS else user_home_brand(db, uid)
         if get_role(db, uid) == "owner":
             r = db.execute("SELECT val FROM meta WHERE k=?", (f"brand_view_{int(uid)}",)).fetchone()
             b = (r["val"] if r else "") or BRAND_DEFAULT
@@ -1361,8 +1379,9 @@ def brand_user_ids(db, brand):
     (owner 2026-11-29: «Caffelito'da kalsın»)."""
     B = brand_branch_ids(db, brand)
     out = set()
-    for r in db.execute("SELECT user_id, role, COALESCE(branch_id, ?) AS b FROM users", (DEFAULT_BRANCH_ID,)).fetchall():
-        if r["role"] == "owner" or int(r["b"] or 0) in B:
+    for r in db.execute("SELECT user_id, role, COALESCE(branch_id, ?) AS b, COALESCE(dual_brand,0) AS d FROM users",
+                        (DEFAULT_BRANCH_ID,)).fetchall():
+        if r["role"] == "owner" or int(r["b"] or 0) in B or int(r["d"] or 0):
             out.add(int(r["user_id"]))
     try:
         cur = current_period()
@@ -12295,6 +12314,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"prfc={1 if (role == 'owner' and payroll_fc_on(db)) else 0}",
         f"f2s={quote(json.dumps(f2s_view(db, user_id) if role == 'owner' else {}, ensure_ascii=False))}",
         f"my_cbo={1 if user_cup_bonus_off(db, user_id) else 0}",
+        f"my_dual={1 if user_dual(db, user_id) else 0}",
         f"par_intern={0 if par_bonus_eligible(db, user_id, user_branch_id(db, user_id)) else 1}",
         f"ts={ts}",
     ]
@@ -12645,7 +12665,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
             "COALESCE(archived,0) AS archived, archived_at, COALESCE(branch_id,1) AS branch_id, "
             "salary_cat_id, COALESCE(op_fine_off,0) AS op_fine_off, COALESCE(close_free,0) AS close_free, "
             "night_mode, COALESCE(pay_daily,0) AS pay_daily, COALESCE(digest_on,0) AS digest_on, "
-            "COALESCE(cup_bonus_off,0) AS cup_bonus_off "
+            "COALESCE(cup_bonus_off,0) AS cup_bonus_off, COALESCE(dual_brand,0) AS dual_brand "
             "FROM users WHERE COALESCE(approved,0)=1 "
             "ORDER BY COALESCE(archived,0), COALESCE(display_name,name)").fetchall()
         baristas = []
@@ -12746,6 +12766,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "cfree": 1 if (b["close_free"] if "close_free" in b.keys() else 0) else 0,
                 "pday": 1 if (b["pay_daily"] if "pay_daily" in b.keys() else 0) else 0,
                 "cbo": 1 if (b["cup_bonus_off"] if "cup_bonus_off" in b.keys() else 0) else 0,
+                "dual": 1 if (b["dual_brand"] if "dual_brand" in b.keys() else 0) else 0,
                 "hb": _hbx, "hx": _hxx,
                 "dgs": 1 if (b["digest_on"] if "digest_on" in b.keys() else 0) else 0,
                 "nmode": (None if ("night_mode" not in b.keys() or b["night_mode"] is None) else int(b["night_mode"])),
@@ -14984,7 +15005,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 _bid_chk = user_branch_id(db, user.id)
             # ── FRANCHISE KİLİDİ (owner 2026-11-30): çalışan yalnız KENDİ franchise'ının
             # şubesinde vardiya açar. Başka franchise'ta çalışacaksa owner onu oraya taşır.
-            if get_role(db, user.id) != "owner" and branch_brand(db, _bid_chk) != user_home_brand(db, user.id):
+            if (get_role(db, user.id) != "owner" and not user_dual(db, user.id)
+                    and branch_brand(db, _bid_chk) != user_home_brand(db, user.id)):
                 _bn_l = (get_branch(db, _bid_chk) or {}).get("name", "")
                 _msg_l = (f"⛔ Филиал «{_bn_l}» относится к другой франшизе ({BRANDS[branch_brand(db, _bid_chk)]}). "
                           "Начать смену там нельзя — попросите владельца перевести вас.")
@@ -17398,6 +17420,44 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     pass
             await update.message.reply_text(
                 f"✅ CPS {per}: пул {fmt_sum(pool)} сум → {_wn}")
+
+        elif action == "brand_switch" and get_role(get_db(), user.id) != "owner":
+            # «İki franchise» çalışanı (owner 2026-12-19): Caffelito ↔ Global kendi geçer.
+            db = get_db()
+            _b = str(data.get("brand") or "")
+            if not user_dual(db, user.id):
+                context.result = {"ok": False, "error": "Переход между франшизами выключен владельцем."}; return
+            if _b not in BRANDS:
+                context.result = {"ok": False, "error": "Неверные данные."}; return
+            _a = get_active_shift(db, user.id)
+            if _a and _a["branch_id"] and branch_brand(db, _a["branch_id"]) != _b:
+                context.result = {"ok": False, "error": "Сначала закройте смену — потом переходите в другую франшизу."}; return
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"brand_view_{user.id}", _b))
+            _B = brand_branch_ids(db, _b)
+            if _B and acting_branch_id(db, user.id) not in _B:
+                db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"cur_branch_{user.id}", str(min(_B))))
+            db.commit()
+            log_action(db, "brand_switch", user.id, user.first_name, None, None, {"brand": _b, "dual": 1})
+            context.result = {"ok": True, "brand": _b}
+
+        elif action == "dual_brand_set":
+            # Owner: çalışan iki franchise'ta da çalışsın mı (owner 2026-12-19).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}; return
+            try:
+                tid = int(data.get("target") or 0)
+            except Exception:
+                tid = 0
+            if not tid or not db.execute("SELECT 1 FROM users WHERE user_id=?", (tid,)).fetchone():
+                context.result = {"ok": False, "error": "Сотрудник не найден."}; return
+            _on = 1 if int(data.get("on") or 0) else 0
+            db.execute("UPDATE users SET dual_brand=? WHERE user_id=?", (_on, tid))
+            if not _on:
+                db.execute("DELETE FROM meta WHERE k=?", (f"brand_view_{tid}",))
+            db.commit()
+            log_action(db, "dual_brand_set", user.id, user.first_name, tid, display_name_for(db, tid), {"on": _on})
+            context.result = {"ok": True, "on": _on}
 
         elif action in ("branch_brand_set", "brand_pin_set", "brand_switch"):
             # FRANCHISE (owner 2026-11-29). Sonuç istemciye döner (sendR).
