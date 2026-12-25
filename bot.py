@@ -1639,6 +1639,12 @@ def brand_filter_payload(db, uid, payload):
         brand = view_brand(db, uid)
         B = brand_branch_ids(db, brand)
         U = brand_user_ids(db, brand)
+        D = {int(r["user_id"]) for r in db.execute("SELECT user_id FROM users WHERE COALESCE(dual_brand,0)=1").fetchall()}
+        DC = set()   # iki franchise çalışanlarının tablosunda geçen vardiya kodları
+        if D:
+            for r in db.execute(f"SELECT DISTINCT code FROM shift_grid WHERE user_id IN ({','.join('?' * len(D))})",
+                                tuple(D)).fetchall():
+                DC |= set(grid_parts(r["code"]))
         names = {display_name_for(db, u, fallback="") for u in U}
         names |= {str(r["name"] or "") for r in db.execute("SELECT user_id, name FROM users").fetchall()
                   if int(r["user_id"]) in U}
@@ -1676,7 +1682,11 @@ def brand_filter_payload(db, uid, payload):
             return [x for x in v if not isinstance(x, dict) or salcat_in_brand(x.get("brand"), brand)]
         if k == "branches":
             return [x for x in v if inB(x.get("id"))]
-        if k in ("roster", "att", "open_shifts", "adv_pend", "kasa_reports"):
+        if k == "roster" and isinstance(v, list):
+            # İki franchise çalışanı iki tabloda da görünür (dual=1: ev şubesi öbür franchise'ta).
+            return [(x if inB(x.get("bid")) else dict(x, dual=1)) for x in v
+                    if inB(x.get("bid")) or int(x.get("id") or 0) in D]
+        if k in ("att", "open_shifts", "adv_pend", "kasa_reports"):
             return flist(v)
         if k == "baristas":
             # Franchise değiştiren kişi eski franchise'ta da görünür (orada kalan alacağı ödensin).
@@ -1684,7 +1694,10 @@ def brand_filter_payload(db, uid, payload):
         if k == "kasa_index":
             return [x for x in v if not isinstance(x, list) or inU(x[1])]
         if k == "shift_tpl" and isinstance(v, dict):
-            return {c: x for c, x in v.items() if not isinstance(x, dict) or "bid" not in x or inB(x["bid"])}
+            # Öbür franchise'ın şablonu (x=1) yalnız «nerede çalışıyor» yazısı için; seçilemez.
+            return {c: (x if not isinstance(x, dict) or "bid" not in x or inB(x["bid"]) else dict(x, x=1))
+                    for c, x in v.items()
+                    if not isinstance(x, dict) or "bid" not in x or inB(x["bid"]) or c in DC}
         if k == "shift_grid" and isinstance(v, dict):
             return {c: x for c, x in v.items() if not str(c).split("-")[0].isdigit() or inU(str(c).split("-")[0])}
         if k == "shift_rules" and isinstance(v, dict):
@@ -1769,6 +1782,11 @@ def acting_branch_id(db, user_id):
             return int(act["branch_id"])
     except Exception:
         pass
+    # «İki franchise» çalışanı (owner 2026-12-25, Hasan): şubesi EKRANDAKİ franchise'tan olur.
+    # Eskiden ev franchise'ına bakılıyordu: Caffelito'ya geçince şube Global'da kalıyor,
+    # vardiya açılamıyordu.
+    dual = get_role(db, user_id) != "owner" and user_dual(db, user_id)
+    brand = view_brand(db, user_id) if dual else user_home_brand(db, user_id)
     try:
         r = db.execute("SELECT val FROM meta WHERE k=?", (f"cur_branch_{user_id}",)).fetchone()
         if r and r["val"]:
@@ -1777,11 +1795,45 @@ def acting_branch_id(db, user_id):
             # Элегант'ta eski «C5» oturumu kalmıştı → «Сейчас на смене»de C5'ten Karina, şube «1»,
             # C5 kategorisi). Başka franchise'ın şubesi yok sayılır; owner hariç (franchise seçer).
             if get_branch(db, b) and (get_role(db, user_id) == "owner"
-                                      or branch_brand(db, b) == user_home_brand(db, user_id)):
+                                      or branch_brand(db, b) == brand):
                 return b
     except Exception:
         pass
-    return user_branch_id(db, user_id)
+    home = user_branch_id(db, user_id)
+    if dual and branch_brand(db, home) != brand:
+        rows = [r for r in db.execute("SELECT * FROM branches WHERE COALESCE(active,1)=1 ORDER BY sort_order, id").fetchall()
+                if branch_brand(db, r["id"]) == brand]
+        ok = [r for r in rows if branch_ready(dict(r))] or rows
+        if ok:
+            return int(ok[0]["id"])
+    return home
+
+
+def dual_week_fact(db, uid, now=None):
+    """Bu haftanın gerçek vardiyaları: [{d: gün 0–6, bid, b, s, e}] (06:00'dan önce = dün; açık vardiyada e='')."""
+    n0 = (now or datetime.now(TZ).replace(tzinfo=None)) - timedelta(hours=6)
+    mon = (n0 - timedelta(days=n0.weekday())).date()
+    out = []
+    for r in db.execute("SELECT start_time, end_time, branch_id FROM shifts WHERE user_id=? AND start_time IS NOT NULL "
+                        "ORDER BY id DESC LIMIT 30", (int(uid),)).fetchall():
+        try:
+            st = _iso_local(r["start_time"])
+            d = ((st - timedelta(hours=6)).date() - mon).days
+        except Exception:
+            continue
+        if 0 <= d <= 6:
+            en = _iso_local(r["end_time"]) if r["end_time"] else None
+            bid = int(r["branch_id"] or 1)
+            out.append({"d": d, "bid": bid, "b": (get_branch(db, bid) or {}).get("name", ""),
+                        "s": st.strftime("%H:%M"), "e": en.strftime("%H:%M") if en else ""})
+    return out[::-1]
+
+
+def dual_enter_branch(db, uid, bid):
+    """İki franchise çalışanı `bid` şubesini seçti → ekranı o franchise'a geçer, şube hatırlanır."""
+    if bid and get_role(db, uid) != "owner" and user_dual(db, uid):
+        db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"brand_view_{int(uid)}", branch_brand(db, bid)))
+        db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"cur_branch_{int(uid)}", str(int(bid))))
 
 
 def resolve_group_id(db, user_id, context=None, branch_id=None):
@@ -12456,6 +12508,11 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                 "AND COALESCE(u.role,'')<>'observer' "
                 "AND NOT (COALESCE(c.slot_role,'')='observer' AND COALESCE(u.role,'')<>'owner') "
                 "ORDER BY COALESCE(u.display_name,u.name)").fetchall()]
+        # İki franchise çalışanı plana önceden konamıyor → bu hafta GERÇEKTE nerede çalıştığı
+        # iki tabloda da görünsün (owner 2026-12-25: «nerede çalışıyor — Caffelito mu Global mı»).
+        for _r in _roster:
+            if user_dual(db, _r["id"]):
+                _r["act"] = dual_week_fact(db, _r["id"])
     except Exception as e:
         logger.warning(f"roster: {e}")
         _roster = []
@@ -15016,6 +15073,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 log_action(db, "shift_start_brand_block", user.id, user.first_name, None, None,
                            {"branch_id": int(_bid_chk or 0)})
                 return
+            dual_enter_branch(db, user.id, _bid_chk)   # vardiya bitince ekran o franchise'ta kalsın
             # ── GRAFİK = EK İZİN (owner 2026-10-13): şubeyi DEĞİŞTİRMEZ. Kişi bugün
             # графикте bu şubeye konmuşsa pozisyon/asistan kuralına takılmadan açar
             # (paralel). Başka şubede açıyorsa normal kurallar geçerli.
@@ -16199,10 +16257,21 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 bid = int(data.get("branch_id") or 0)
             except Exception:
                 bid = 0
+            _emp = get_role(db, user.id) != "owner"
+            if _emp and bid and get_branch(db, bid):
+                _sb_br, _sb_a = branch_brand(db, bid), get_active_shift(db, user.id)
+                if _sb_br != user_home_brand(db, user.id) and not user_dual(db, user.id):
+                    context.result = {"ok": False, "error": "Этот филиал в другой франшизе — попросите владельца включить вам обе."}; return
+                if _sb_a and _sb_a["branch_id"] and branch_brand(db, _sb_a["branch_id"]) != _sb_br:
+                    context.result = {"ok": False, "error": "Сначала закройте смену — потом переходите в другую франшизу."}; return
             if bid and branch_ready(get_branch(db, bid)):
                 db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)",
                            (f"cur_branch_{user.id}", str(bid)))
+                dual_enter_branch(db, user.id, bid)
                 db.commit()
+                context.result = {"ok": True, "branch_id": bid}
+            else:
+                context.result = {"ok": False, "error": "Филиал ещё не подключён к группе Telegram."}
 
         elif action == "move_shift_branch":
             # Açık vardiyayı başka şubeye taşı (çalışma süresi korunur, sonraki
@@ -16215,6 +16284,12 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             if bid and branch_ready(get_branch(db, bid)):
                 act = get_active_shift(db, user.id)
                 _old_bid = int(act["branch_id"] or 0) if act is not None else 0
+                # Açık vardiya franchise'lar arasında taşınmaz: maaş/kasa ayrı defterde.
+                if (get_role(db, user.id) != "owner"
+                        and branch_brand(db, bid) != branch_brand(db, _old_bid or acting_branch_id(db, user.id))):
+                    _mm = "Сначала закройте смену — потом откройте новую в другой франшизе."
+                    context.result = {"ok": False, "error": _mm}
+                    await update.message.reply_text("⛔ " + _mm); return
                 if act is not None:
                     db.execute("UPDATE shifts SET branch_id=? WHERE id=?", (bid, act["id"]))
                 db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)",
@@ -17706,6 +17781,8 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             db.execute("UPDATE users SET branch_id=? WHERE user_id=?", (bid, tid))
             # Franchise değiştiyse geçiş anı yazılır: o andan önceki para eski franchise'ta kalır.
             record_brand_move(db, tid, _ob, branch_brand(db, bid))
+            if not get_active_shift(db, tid):
+                dual_enter_branch(db, tid, bid)
             db.commit()
             log_action(db, "assign_branch", user.id, user.first_name, tid,
                        display_name_for(db, tid), {"branch_id": bid})
