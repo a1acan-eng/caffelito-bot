@@ -25175,6 +25175,20 @@ async def web_global_logo(request):
     return _cors(r)
 
 
+async def web_asset(request):
+    """/assets/<içerik özeti>.woff2|webp — yazı tipleri ve görsel (owner 2026-12-25: «optimizasyon»).
+    Sayfanın içinde gömülüydüler, her güncellemede baştan iniyorlardı. Ad içeriğe bağlı →
+    telefon bir kez indirir, bir yıl saklar."""
+    fn = request.match_info.get("fname", "")
+    full = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nero", "assets", fn)
+    if not re.fullmatch(r"[0-9a-f]{16}\.(woff2|webp)", fn) or not os.path.isfile(full):
+        return web.Response(status=404)
+    r = web.FileResponse(full)
+    r.content_type = "font/woff2" if fn.endswith(".woff2") else "image/webp"
+    r.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return _cors(r)
+
+
 async def web_ava(request):
     """/ava/<uid>.jpg?s=<imza> — çalışanın Telegram avatarı (önbellekten)."""
     try:
@@ -26352,6 +26366,7 @@ async def start_web_server(app):
         web.get("/health", web_health),
         web.get("/ava/{uid:\\d+}.jpg", web_ava),
         web.get("/app", web_app_current),
+        web.get("/assets/{fname}", web_asset),
         web.get("/global-logo.webp", web_global_logo),
         web.get("/caffelito-logo.webp", web_global_logo),
         web.get("/nero/{path:.+}", web_nero),
