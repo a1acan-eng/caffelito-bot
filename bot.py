@@ -12155,7 +12155,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
                              "stdh": branch_std_hours(db, b["id"]),
                              "stdh_set": 1 if (b.get("std_shift_h") or 0) else 0,
                              "brand": (b.get("brand") if b.get("brand") in BRANDS else BRAND_DEFAULT),
-                             "gday": (gday_state(db, b["id"]) if b.get("brand") == "global" else None)}
+                             "gday": (gday_state(db, b["id"]) if b.get("brand") == "global" else None),
+                             "paper": 1 if paper_on(db, b["id"]) else 0}
                             for b in get_branches(db, only_active=False)]
         else:
             # BARISTA'YA DA ÇALIŞMA SAATLERİ GİDER. Eskiden sadece {id, name}
@@ -17605,6 +17606,25 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             db.commit()
             log_action(db, "digest_sub_set", user.id, user.first_name, tid, display_name_for(db, tid), {"on": _on})
             context.result = {"ok": True, "on": _on}
+
+        elif action == "paper_set":
+            # AI: kâğıt rapor kontrolü şube şube aç/kapa (owner 2026-12-25).
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
+                return
+            try:
+                _pb = int(data.get("branch_id") or 0)
+            except Exception:
+                _pb = 0
+            if not get_branch(db, _pb):
+                context.result = {"ok": False, "error": "Филиал не найден."}
+                return
+            _po = 1 if int(data.get("on") or 0) else 0
+            db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (f"paper_on_{_pb}", str(_po)))
+            db.commit()
+            log_action(db, "paper_set", user.id, user.first_name, None, None, {"branch_id": _pb, "on": _po})
+            context.result = {"ok": True, "on": _po, "key": 1 if nero_ai_on() else 0}
 
         elif action == "gday_set":
             # «Закрыть сутки» ayarı — şube başına (owner 2026-11-30).
@@ -26740,6 +26760,12 @@ def _paper_dt(v):
         return None
 
 
+def paper_on(db, branch_id):
+    """Şubede kâğıt rapor kontrolü açık mı (owner şube şube dener; varsayılan KAPALI)."""
+    r = db.execute("SELECT val FROM meta WHERE k=?", (f"paper_on_{int(branch_id or 0)}",)).fetchone()
+    return bool(r and str(r["val"]) == "1")
+
+
 def paper_find_report(db, branch_id, at, uid=None):
     """Fotoğrafa ait kasa raporu: aynı şube, fotoğraftan en çok 2 saat önce ya da sonra gelen.
     Önce fotoğrafı atanın kendi raporu, sonra en yenisi."""
@@ -26990,7 +27016,7 @@ async def paper_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(paper_text(db, rep, paper)[:4000], parse_mode="HTML")
         return
     b = db.execute("SELECT id FROM branches WHERE group_chat_id=? LIMIT 1", (str(chat.id),)).fetchone()
-    if not b:
+    if not b or not paper_on(db, b["id"]):
         return
     task = asyncio.create_task(paper_check_group(
         context.bot, db, int(b["id"]), user.id if user else None,
