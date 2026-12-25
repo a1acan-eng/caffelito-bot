@@ -73,5 +73,28 @@ check(not db.execute("SELECT 1 FROM meta WHERE k=?", (f"paper_ok_{rid}",)).fetch
 cl = Cl(); check(run(FB(), cl, 2) is None and not cl.calls, 'Magic grubu C5 raporuna bakmaz')
 report(30, 2, ostalos=json.dumps({c[0]: 1 for c in CUPS}, ensure_ascii=False))
 check(bot.paper_match_report(db, PAPER)["branch_id"] == 1, 'özelden: bardakları tutan rapor bulunur')
+# şube şube aç/kapa: varsayılan kapalı, yalnız owner açar
+SEEN = []
+async def fake(b_, d_, bid, *a, **k): SEEN.append(bid)
+_real, bot.paper_check_group = bot.paper_check_group, fake
+def photo(chat):
+    u = NS(effective_message=NS(photo=[NS(file_id="F")], document=None), effective_chat=NS(id=chat, type="supergroup"), effective_user=NS(id=10))
+    async def go():
+        await bot.paper_photo(u, NS(bot=FB())); await asyncio.sleep(0.01)
+    asyncio.run(go())
+class B2:
+    def __getattr__(self, n):
+        async def f(*a, **k): return None
+        return f
+def act(uid, p):
+    ctx = bot._ShimContext(B2(), {}, uid=uid)
+    asyncio.run(bot.handle_webapp_data(bot._ShimUpdate(B2(), uid, f'U{uid}', None, json.dumps(p)), ctx))
+    return getattr(ctx, 'result', None)
+photo(-101); check(SEEN == [], 'varsayılan: kapalı')
+r = act(10, {'action': 'paper_set', 'branch_id': 1, 'on': 1}); check(r and r['ok'] is False and not bot.paper_on(db, 1), 'barista açamaz')
+r = act(1, {'action': 'paper_set', 'branch_id': 1, 'on': 1}); check(r and r['ok'] and r['key'] == 1, 'owner C5\'te açtı')
+photo(-101); photo(-102); check(SEEN == [1], f'yalnız C5 kontrol edilir, Magic hayır ({SEEN})')
+act(1, {'action': 'paper_set', 'branch_id': 1, 'on': 0}); photo(-101); check(SEEN == [1], 'kapatınca durur')
+bot.paper_check_group = _real
 print('ALL OK' if not FAIL else 'FAILED: %s' % FAIL)
 raise SystemExit(1 if FAIL else 0)
