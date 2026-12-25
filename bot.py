@@ -20021,6 +20021,10 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                         await context.bot.send_message(chat_id=int(group_id), text=st, parse_mode="HTML")
                 except Exception as e:
                     logger.error(f"STOK alert failed: {e}")
+            # Otomatik kontrol → owner'a özelden (gruba yazılmaz)
+            _ck = db.execute("SELECT id FROM cashreports WHERE user_id=? ORDER BY id DESC LIMIT 1", (user.id,)).fetchone()
+            if _ck:
+                await cash_report_check_send(context.bot, db, int(_ck["id"]))
             if _cr_autoclosed is not None:
                 # Kisi normal «Смена закрыта» mesajini almadi — kapanisin gercekten
                 # oldugunu ve saatini gorsun.
@@ -26933,6 +26937,159 @@ async def paper_read(db, blob, mime="image/jpeg", client=None):
     except Exception as e:
         logger.warning(f"paper_read: {type(e).__name__}: {e}")
         return None
+
+
+# ─── Kapanış raporunun OTOMATİK kontrolü (owner 2026-12-25: «gruba attıklarında bazen
+# kontrol edemiyorum, doğru mu yaptılar») — AI'sız; sonuç yalnız owner'lara özelden. ───
+CR_CHECK_DAYS = 60       # karşılaştırma geçmişi
+CR_CHECK_MIN = 6         # «normal»i bilmek için en az bu kadar benzer rapor
+
+
+def _median(v):
+    v = sorted(v)
+    n = len(v)
+    return 0 if not n else (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2)
+
+
+def cash_report_check(db, rid):
+    """→ (rapor, [dikkat edilecek noktalar]). Yalnız Nero'daki kayıtlara bakar: nakit
+    toplamı kapanışta girilmediği için kasanın tutarı burada DOĞRULANMAZ."""
+    rep = db.execute("SELECT * FROM cashreports WHERE id=?", (int(rid),)).fetchone()
+    if not rep:
+        return None, []
+    out = []
+    bid = int(rep["branch_id"] or 1)
+    me = _cr_time_key(rep)
+    since = (datetime.now(TZ) - timedelta(days=CR_CHECK_DAYS)).strftime("%Y-%m-%d")
+    hist = [r for r in db.execute("SELECT * FROM cashreports WHERE COALESCE(branch_id,1)=? AND id!=? AND date>=? "
+                                  "ORDER BY id DESC LIMIT 300", (bid, int(rid), since)).fetchall()
+            if _cr_time_key(r) <= me]
+    prev = max(hist, key=lambda r: (_cr_time_key(r), int(r["id"])), default=None)
+    nm = _paper_nums(rep)
+    order = {k: i for i, k in enumerate(PAPER_CUPS)}
+    names = sorted(nm, key=lambda k: (order.get(k, 99), k))
+    # 1) «Было» = önceki kapanışın «Осталось»u
+    if prev is not None:
+        pn = _paper_nums(prev)
+        who = display_name_for(db, int(prev["user_id"] or 0), fallback=prev["user_name"] or "?")
+        for k in names:
+            if k not in pn:
+                continue
+            d = nm[k]["b"] - pn[k]["o"]
+            if d:
+                out.append(f"{k}: {who} оставил(а) {pn[k]['o']}, а смена начата с {nm[k]['b']} "
+                           f"({'не хватает' if d < 0 else 'лишние'} {abs(d)} шт)")
+    # 2) bardak hesabı ve завоз
+    try:
+        moved = {str(r["item"] or "").strip().lower() for r in db.execute(
+            "SELECT item FROM brx_tx WHERE rep_from=? OR rep_to=?", (int(rid), int(rid))).fetchall()}
+    except Exception:
+        moved = set()
+    for k in names:
+        x = nm[k]
+        have = x["b"] + x["r"]
+        if x["o"] > have:
+            out.append(f"{k}: осталось {x['o']}, а было всего {have}")
+        elif have - x["o"] != x["s"]:
+            out.append(f"{k}: {have} − {x['o']} = {have - x['o']}, а продано записано {x['s']}")
+        elif x["o"] == 0 and have >= 50:
+            out.append(f"{k}: осталось 0 из {have} — возможно, остаток не посчитан")
+        if 0 < x["r"] < 20 and k.lower() not in moved:
+            out.append(f"{k}: завоз всего {x['r']} шт — возможно, записаны пачки вместо штук")
+    # 3) satış, aynı saatlerde başlayan vardiyalara göre
+    def hr(r):
+        d = _iso_local(r["start_time"])
+        return None if d is None else d.hour + d.minute / 60
+
+    def rate(r):
+        h = float(r["hours"] or 0)
+        return int(r["cups_total"] or 0) / h if h >= 1 else None
+    h0, r0, total = hr(rep), rate(rep), int(rep["cups_total"] or 0)
+    if total == 0 and float(rep["hours"] or 0) >= 4:
+        out.append("Продано 0 стаканов за всю смену")
+    elif h0 is not None and r0 is not None:
+        same = []
+        for r in hist:
+            h, q = hr(r), rate(r)
+            if h is not None and q and min(abs(h - h0), 24 - abs(h - h0)) <= 3:
+                same.append(q)
+        if len(same) >= CR_CHECK_MIN:
+            norm = _median(same[:30])
+            usual = int(round(norm * float(rep["hours"])))
+            if usual >= 10 and (r0 < norm * 0.4 or r0 > norm * 2.2):
+                out.append(f"Продано {total} шт — {'намного меньше' if r0 < norm else 'намного больше'} "
+                           f"обычного (обычно около {usual})")
+    # 4) masraflar
+    ex = exp_items(rep["expenses"])
+    old = [(r, exp_items(r["expenses"])) for r in hist]
+    seen = {}
+    for n, a in ex:
+        seen[(n.lower(), a)] = seen.get((n.lower(), a), 0) + 1
+    big = set()
+    for (n, a), c in seen.items():
+        show = next(x for x, y in ex if x.lower() == n and y == a)
+        if c > 1:
+            out.append(f"Расход «{show}» {fmt_sum(a)} записан {c} раза")
+        same_amt = [y for _r, it in old for x, y in it if x.lower() == n]
+        # Önceki raporda da aynısı (sık tekrarlanan kalem değilse) — iki kez yazılmış olabilir
+        if prev is not None and a >= 100000 and same_amt.count(a) == 1 \
+                and (n, a) in [(x.lower(), y) for x, y in exp_items(prev["expenses"])] \
+                and me - _cr_time_key(prev) <= timedelta(hours=36):
+            out.append(f"Расход «{show}» {fmt_sum(a)} уже был в прошлом отчёте")
+        if n in ("прочее", "без названия"):
+            if a >= 50000:
+                out.append(f"Расход {fmt_sum(a)} без названия")
+        elif len(same_amt) >= 4:
+            m = _median(same_amt)
+            if a > m * 2 and a - m >= 50000:
+                out.append(f"Расход «{show}» {fmt_sum(a)} — обычно около {fmt_sum(int(m))}")
+                big.add(n)
+        elif a >= 300000:
+            out.append(f"Крупный расход «{show}» {fmt_sum(a)}")
+            big.add(n)
+    sums = [sum(a for _n, a in it) for _r, it in old if it]
+    tot = sum(a for _n, a in ex)
+    if not big and len(sums) >= CR_CHECK_MIN:
+        m = _median(sums[:30])
+        if tot > m * 2.5 and tot - m >= 200000:
+            out.append(f"Расходы всего {fmt_sum(tot)} — обычно около {fmt_sum(int(m))}")
+    return rep, out
+
+
+def cash_report_check_text(db, rid):
+    from html import escape as _e
+    rep, bad = cash_report_check(db, rid)
+    if rep is None:
+        return None, False
+    head = (f"<b>{_e(str((get_branch(db, rep['branch_id'] or 1) or {}).get('name') or '?'))} · "
+            f"{_e(display_name_for(db, int(rep['user_id'] or 0), fallback=rep['user_name'] or '?'))}</b>")
+    exp = sum(a for _n, a in exp_items(rep["expenses"]))
+    if not bad:
+        return (f"✅ {head}: отчёт в порядке\n"
+                f"Продано {int(rep['cups_total'] or 0)} шт · расходы {fmt_sum(exp)} сум"), False
+    t = f"⚠️ {head}: проверьте отчёт\n\n" + "\n".join("• " + _e(x) for x in bad[:15])
+    if len(bad) > 15:
+        t += f"\n… и ещё {len(bad) - 15}"
+    if (rep["note"] or "").strip():
+        t += f"\n\n📝 {_e(str(rep['note']).strip()[:500])}"
+    return t, True
+
+
+async def cash_report_check_send(bot_, db, rid):
+    """Sonuç owner'lara özelden; her şey yolundaysa sessiz bildirim."""
+    try:
+        t, bad = cash_report_check_text(db, rid)
+    except Exception as e:
+        logger.warning(f"cash_report_check {rid}: {type(e).__name__}: {e}")
+        return
+    if not t:
+        return
+    for o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+        try:
+            await bot_.send_message(chat_id=int(o["user_id"]), text=t, parse_mode="HTML",
+                                    disable_notification=not bad)
+        except Exception as e:
+            logger.warning(f"cash_report_check → {o['user_id']}: {e}")
 
 
 async def paper_check_group(bot_, db, branch_id, uid, at, file_id, mime, client=None, wait=True):
