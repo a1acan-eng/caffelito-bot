@@ -26554,6 +26554,19 @@ def nero_ai_usage_add(db, inp_t, out_t):
     return u
 
 
+def nero_ai_usd_add(db, usd):
+    """Pahalı modelin (kâğıt rapor okuma) harcaması — aylık sayaca doğrudan $ olarak."""
+    k = "nero_ai_usage_" + datetime.now(TZ).strftime("%Y-%m")
+    r = db.execute("SELECT val FROM meta WHERE k=?", (k,)).fetchone()
+    try:
+        u = json.loads(r["val"]) if r and r["val"] else {}
+    except Exception:
+        u = {}
+    u["usd"] = round(float(u.get("usd", 0) or 0) + float(usd or 0), 6)
+    db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (k, json.dumps(u)))
+    db.commit()
+
+
 def nero_ai_usage(db):
     k = "nero_ai_usage_" + datetime.now(TZ).strftime("%Y-%m")
     r = db.execute("SELECT val FROM meta WHERE k=?", (k,)).fetchone()
@@ -26561,7 +26574,8 @@ def nero_ai_usage(db):
         u = json.loads(r["val"]) if r and r["val"] else {}
     except Exception:
         u = {}
-    cost = int(u.get("in", 0)) / 1e6 * NERO_AI_PRICE[0] + int(u.get("out", 0)) / 1e6 * NERO_AI_PRICE[1]
+    cost = int(u.get("in", 0)) / 1e6 * NERO_AI_PRICE[0] + int(u.get("out", 0)) / 1e6 * NERO_AI_PRICE[1] \
+        + float(u.get("usd", 0) or 0)
     return {"n": int(u.get("n", 0)), "usd": round(cost, 4)}
 
 
@@ -26674,6 +26688,322 @@ async def nero_ai_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(ans[i:i + 3900])
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# KÂĞIT RAPOR KONTROLÜ (owner 2026-12-25): barista kâğıt «СМЕННЫЙ ОТЧЁТ»in fotoğrafını
+# şube grubuna atıyor → AI okur, KOD Nero'daki kasa raporuyla karşılaştırır, sonuç YALNIZ
+# owner'a özelden gider. Modele Nero'nun rakamları verilmez (okuma önyargısız kalsın).
+# Kayıtlarda hiçbir şey değişmez. ANTHROPIC_API_KEY yoksa kapalı.
+# ══════════════════════════════════════════════════════════════════════════
+NERO_PAPER_MODEL = os.getenv("NERO_PAPER_MODEL", "claude-opus-5-6")
+NERO_PAPER_PRICE = (4.0, 20.0)      # $ / 1M token (giriş, çıkış)
+NERO_PAPER_DAY_LIMIT = 80           # günde en çok kaç grup fotoğrafına bakılır
+PAPER_BEFORE_H = 2                  # fotoğraf rapordan en çok bu kadar saat sonra
+PAPER_WAIT_MIN = 40                 # fotoğraf önce geldiyse rapor bu kadar dakika beklenir
+PAPER_CUPS = ["Стакан 500", "Стакан 400", "Стакан 300", "Стакан 200", "Стакан 100", "Купол 400", "Купол 300"]
+PAPER_TASKS = set()
+PAPER_LOCKS = {}
+
+_P_INT = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+
+def _p_obj(props):
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+
+PAPER_IS_SCHEMA = _p_obj({"is_report": {"type": "boolean"}})
+PAPER_SCHEMA = _p_obj({
+    "is_report": {"type": "boolean"},
+    "barista": {"type": "string"},
+    "cups": {"type": "array", "items": _p_obj({
+        "name": {"type": "string", "enum": PAPER_CUPS}, "bylo": _P_INT, "ostalos": _P_INT, "prodano": _P_INT})},
+    "cups_total": _P_INT,
+    "expenses": {"type": "array", "items": _p_obj({"name": {"type": "string"}, "amount": _P_INT})},
+    "terminal": _P_INT, "qr": _P_INT, "vyshlo": _P_INT, "zarplata": _P_INT, "kassa": _P_INT,
+    "unclear": {"type": "array", "items": {"type": "string"}},
+})
+PAPER_PROMPT = """На фото — бумажный бланк «СМЕННЫЙ ОТЧЁТ» кофейни, заполненный от руки. Перепиши его в JSON.
+
+- Пиши ровно то, что написано на бумаге. Ничего не исправляй и не пересчитывай, даже если арифметика не сходится.
+- Пустая клетка — null. Прочерк в «Продано» — 0.
+- Числа без точек и пробелов: 1.350.000 → 1350000. Если написано 125 — пиши 125.
+- vyshlo — «Вышло», zarplata — «Зарплата», kassa — «Касса (остаток в кассе)».
+- unclear — клетки, где цифра читается неуверенно, например «Стакан 300, было: 584 или 594».
+- Если видно несколько листов — читай только верхний, который виден полностью.
+- Если это не такой бланк — is_report: false, списки пустые, остальное null."""
+
+
+def _paper_dt(v):
+    try:
+        d = datetime.fromisoformat(str(v))
+        return d.astimezone(TZ).replace(tzinfo=None) if d.tzinfo else d
+    except Exception:
+        return None
+
+
+def paper_find_report(db, branch_id, at, uid=None):
+    """Fotoğrafa ait kasa raporu: aynı şube, fotoğraftan en çok 2 saat önce ya da sonra gelen.
+    Önce fotoğrafı atanın kendi raporu, sonra en yenisi."""
+    out = []
+    for r in db.execute("SELECT * FROM cashreports WHERE COALESCE(branch_id,1)=? ORDER BY id DESC LIMIT 8",
+                        (int(branch_id),)).fetchall():
+        d = _paper_dt(r["created_at"])
+        if d and d >= at - timedelta(hours=PAPER_BEFORE_H):
+            out.append(r)
+    if not out:
+        return None
+    return next((r for r in out if uid and int(r["user_id"] or 0) == int(uid)), out[0])
+
+
+def _paper_nums(rep):
+    def j(v):
+        try:
+            x = json.loads(v or "{}")
+            return x if isinstance(x, dict) else {}
+        except Exception:
+            return {}
+    b, r, o, s = j(rep["bylo"]), j(rep["restock"]), j(rep["ostalos"]), j(rep["sold"])
+    n = lambda d, k: int(d.get(k, 0) or 0)
+    return {k: {"b": n(b, k), "r": n(r, k), "o": n(o, k), "s": n(s, k)} for k in set(b) | set(r) | set(o) | set(s)}
+
+
+def _paper_money(v):
+    """Kâğıtta «125» = 125.000."""
+    if v is None:
+        return None
+    v = int(v)
+    return v * 1000 if 0 < v < 1000 else v
+
+
+def paper_match_report(db, paper, days=3):
+    """Owner fotoğrafı özelden atınca: son günlerin raporları içinde bardakları en çok tutan."""
+    best, lim = None, datetime.now(TZ).replace(tzinfo=None) - timedelta(days=days)
+    for r in db.execute("SELECT * FROM cashreports ORDER BY id DESC LIMIT 80").fetchall():
+        d = _paper_dt(r["created_at"])
+        if not d or d < lim:
+            continue
+        nm = _paper_nums(r)
+        sc = sum(1 for c in paper.get("cups") or [] if c["name"] in nm and c.get("ostalos") is not None
+                 and nm[c["name"]]["o"] == c["ostalos"])
+        if sc >= 3 and (best is None or sc > best[0]):
+            best = (sc, r)
+    return best[1] if best else None
+
+
+def paper_compare(rep, paper):
+    """→ (farklar, kâğıdın kendi hesap hataları). Metin listeleri (HTML'siz)."""
+    diff, own = [], []
+    nm = _paper_nums(rep)
+    f = lambda v: "—" if v is None else fmt_sum(int(v))
+    tot = 0
+    for c in paper.get("cups") or []:
+        k, b, o, s = c["name"], c.get("bylo"), c.get("ostalos"), c.get("prodano")
+        tot += int(s or 0)
+        if b is None and o is None and s is None:
+            continue
+        x = nm.get(k, {"b": 0, "r": 0, "o": 0, "s": 0})
+        if b is not None and b not in (x["b"], x["b"] + x["r"]):
+            diff.append(f"{k}, было: на бумаге {b}, в Nero {x['b'] + x['r']}")
+        if o is not None and o != x["o"]:
+            diff.append(f"{k}, осталось: на бумаге {o}, в Nero {x['o']}")
+        if s is not None and s != x["s"]:
+            diff.append(f"{k}, продано: на бумаге {s}, в Nero {x['s']}")
+        if None not in (b, o, s) and b - o != s and b + x["r"] - o != s:
+            own.append(f"{k}: {b} − {o} = {b - o}, а написано {s}")
+    ct = paper.get("cups_total")
+    if ct is not None and ct != int(rep["cups_total"] or 0):
+        diff.append(f"Итого продано: на бумаге {ct}, в Nero {int(rep['cups_total'] or 0)}")
+    if ct is not None and tot and tot != ct:
+        own.append(f"Итого продано: сумма строк {tot}, а написано {ct}")
+    for key, col, lbl in (("terminal", "terminal", "Терминал"), ("vyshlo", "vyshlo", "Вышло"),
+                          ("zarplata", "daily_pay", "Зарплата (дневной бонус)"), ("kassa", "kassa", "Касса")):
+        v = _paper_money(paper.get(key))
+        if v is not None and v != int(rep[col] or 0):
+            diff.append(f"{lbl}: на бумаге {f(v)}, в Nero {f(rep[col] or 0)}")
+    # Расходы: tutar tutar eşleştir (isimler elde farklı yazılıyor).
+    try:
+        ne = [[str(e.get("n") or "?"), int(e.get("a") or 0)] for e in json.loads(rep["expenses"] or "[]")
+              if isinstance(e, dict) and int(e.get("a") or 0)]
+    except Exception:
+        ne = []
+    left = list(ne)
+    for e in paper.get("expenses") or []:
+        a = _paper_money(e.get("amount"))
+        if not a:
+            continue
+        hit = next((x for x in left if x[1] == a), None)
+        if hit:
+            left.remove(hit)
+        else:
+            diff.append(f"Расход «{e.get('name') or '?'}» {f(a)}: в Nero нет")
+    for x in left:
+        diff.append(f"Расход «{x[0]}» {f(x[1])}: на бумаге нет")
+    return diff, own
+
+
+def paper_text(db, rep, paper):
+    from html import escape as _e
+    diff, own = paper_compare(rep, paper)
+    d = _paper_dt(rep["created_at"])
+    t = (f"🧾 <b>Бумага ↔ Nero · {_e(str((get_branch(db, rep['branch_id'] or 1) or {}).get('name') or ''))}</b>\n"
+         f"{_e(display_name_for(db, int(rep['user_id'] or 0), fallback=rep['user_name'] or '?'))}"
+         f" · отчёт {d.strftime('%d.%m %H:%M') if d else ''}\n\n")
+    if diff:
+        t += f"⚠️ <b>Расхождения: {len(diff)}</b>\n" + "\n".join("• " + _e(x) for x in diff)
+    else:
+        t += "✅ <b>Всё сошлось</b>: стаканы, расходы и касса."
+    if own:
+        t += "\n\n✏️ <b>На бумаге не сходится счёт</b>\n" + "\n".join("• " + _e(x) for x in own)
+    un = [str(x) for x in (paper.get("unclear") or []) if str(x).strip()][:8]
+    if un:
+        t += "\n\n❔ <b>Почерк неясен</b>\n" + "\n".join("• " + _e(x[:120]) for x in un)
+    if diff:
+        t += "\n\nAI мог неверно прочитать цифру — сверьте с фото."
+    return t
+
+
+async def _paper_call(client, model, blob, mime, prompt, schema, effort, max_tokens):
+    import base64
+    resp = await client.messages.create(
+        model=model, max_tokens=max_tokens,
+        output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": mime,
+                                         "data": base64.standard_b64encode(blob).decode("ascii")}},
+            {"type": "text", "text": prompt}]}])
+    u = getattr(resp, "usage", None)
+    use = (int(getattr(u, "input_tokens", 0) or 0), int(getattr(u, "output_tokens", 0) or 0))
+    if resp.stop_reason != "end_turn":
+        logger.warning(f"paper: stop_reason={resp.stop_reason} model={model}")
+        return None, use
+    try:
+        return json.loads("".join(b.text for b in resp.content if getattr(b, "type", "") == "text")), use
+    except Exception as e:
+        logger.warning(f"paper json: {e}")
+        return None, use
+
+
+async def paper_read(db, blob, mime="image/jpeg", client=None):
+    """Fotoğraf → sözlük; rapor kâğıdı değilse False; okunamadıysa None."""
+    global _nero_ai_client
+    if client is None:
+        if _nero_ai_client is None:
+            import anthropic
+            _nero_ai_client = anthropic.AsyncAnthropic(max_retries=2, timeout=90.0)
+        client = _nero_ai_client
+    try:
+        q, (i, o) = await _paper_call(client, NERO_AI_MODEL, blob, mime,
+                                      "Это фото бумажного бланка «СМЕННЫЙ ОТЧЁТ» (таблица стаканов, расходы, касса)?",
+                                      PAPER_IS_SCHEMA, "low", 2000)
+        nero_ai_usd_add(db, i / 1e6 * NERO_AI_PRICE[0] + o / 1e6 * NERO_AI_PRICE[1])
+        if q is None:
+            return None
+        if not q.get("is_report"):
+            return False
+        p, (i, o) = await _paper_call(client, NERO_PAPER_MODEL, blob, mime, PAPER_PROMPT, PAPER_SCHEMA, "medium", 16000)
+        nero_ai_usd_add(db, i / 1e6 * NERO_PAPER_PRICE[0] + o / 1e6 * NERO_PAPER_PRICE[1])
+        if p is None:
+            return None
+        return p if p.get("is_report") else False
+    except Exception as e:
+        logger.warning(f"paper_read: {type(e).__name__}: {e}")
+        return None
+
+
+async def paper_check_group(bot_, db, branch_id, uid, at, file_id, mime, client=None, wait=True):
+    """Gruptaki fotoğraf: raporu bul (yoksa bekle) → oku → karşılaştır → owner'lara özelden."""
+    rep, tries = None, (PAPER_WAIT_MIN if wait else 1)
+    for n in range(tries):
+        rep = paper_find_report(db, branch_id, at, uid)
+        if rep or n == tries - 1:
+            break
+        await asyncio.sleep(60)
+    if not rep:
+        return None          # yakında kapanış yok → sıradan fotoğraf, AI'ya gitmez
+    async with PAPER_LOCKS.setdefault(int(branch_id), asyncio.Lock()):
+        key = f"paper_ok_{int(rep['id'])}"
+        if db.execute("SELECT 1 FROM meta WHERE k=?", (key,)).fetchone():
+            return None      # bu rapor zaten kontrol edildi (albümün diğer fotoğrafları)
+        dk = "paper_day_" + datetime.now(TZ).strftime("%Y-%m-%d")
+        r = db.execute("SELECT val FROM meta WHERE k=?", (dk,)).fetchone()
+        used = int(r["val"]) if r and str(r["val"] or "").isdigit() else 0
+        if used >= NERO_PAPER_DAY_LIMIT:
+            return None
+        db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,?)", (dk, str(used + 1)))
+        db.commit()
+        blob = bytes(await (await bot_.get_file(file_id)).download_as_bytearray())
+        paper = await paper_read(db, blob, mime, client)
+        if not paper:
+            return paper
+        rep = db.execute("SELECT * FROM cashreports WHERE id=?", (int(rep["id"]),)).fetchone() or rep
+        txt = paper_text(db, rep, paper)
+        db.execute("INSERT OR REPLACE INTO meta (k,val) VALUES (?,'1')", (key,))
+        db.commit()
+    for o in db.execute("SELECT user_id FROM users WHERE role='owner'").fetchall():
+        try:
+            await bot_.send_photo(int(o["user_id"]), file_id)
+        except Exception as e:
+            logger.warning(f"paper photo → {o['user_id']}: {e}")
+        try:
+            await bot_.send_message(int(o["user_id"]), txt[:4000], parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"paper text → {o['user_id']}: {e}")
+    return txt
+
+
+def _paper_file(msg):
+    if msg.photo:
+        return msg.photo[-1].file_id, "image/jpeg"
+    d = msg.document
+    if d and (d.mime_type or "") in ("image/jpeg", "image/png", "image/webp") and int(d.file_size or 0) <= 5_000_000:
+        return d.file_id, d.mime_type
+    return None, None
+
+
+async def paper_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Şube grubuna atılan fotoğraf → arka planda kâğıt rapor kontrolü.
+    Owner bota ÖZELDEN atarsa: son 3 günün raporlarından eşleşeni bulup cevap verir."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not nero_ai_on():
+        return
+    fid, mime = _paper_file(msg)
+    if not fid:
+        return
+    db = get_db()
+    if chat.type == "private":
+        if not user or not nero_ai_allowed(db, user.id):
+            return
+        await msg.reply_text("🧾 Читаю бланк…")
+        blob = bytes(await (await context.bot.get_file(fid)).download_as_bytearray())
+        paper = await paper_read(db, blob, mime)
+        if paper is None:
+            await msg.reply_text("⚠️ Не удалось прочитать фото. Попробуйте ещё раз.")
+            return
+        if paper is False:
+            await msg.reply_text("Это не похоже на бланк «Сменный отчёт».")
+            return
+        rep = paper_match_report(db, paper)
+        if not rep:
+            await msg.reply_text("Бланк прочитан, но подходящего отчёта за последние 3 дня в Nero не нашлось.")
+            return
+        await msg.reply_text(paper_text(db, rep, paper)[:4000], parse_mode="HTML")
+        return
+    b = db.execute("SELECT id FROM branches WHERE group_chat_id=? LIMIT 1", (str(chat.id),)).fetchone()
+    if not b:
+        return
+    task = asyncio.create_task(paper_check_group(
+        context.bot, db, int(b["id"]), user.id if user else None,
+        datetime.now(TZ).replace(tzinfo=None), fid, mime))
+    PAPER_TASKS.add(task)
+
+    def _done(tk):
+        PAPER_TASKS.discard(tk)
+        if not tk.cancelled() and tk.exception():
+            logger.warning(f"paper_check_group: {tk.exception()}")
+    task.add_done_callback(_done)
+
+
 async def cmd_nero(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = get_db()
     if not nero_ai_allowed(db, update.effective_user.id):
@@ -26729,6 +27059,7 @@ def main():
     app.add_handler(CommandHandler("nero", cmd_nero))
     # Nero AI: özelden düz yazı (komut değil). İzinsiz kişiler için hiçbir şey değişmez.
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, nero_ai_message))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, paper_photo))
     # Click/Payme yakalama İPTAL edildi (notifier'lar bot, grup bot-to-bot engeli, admin gerekiyor).
     # Handler'lar kayıt edilmiyor → capture/paydebug/my_chat_member çalışmaz.
     print("☕ Caffelito Bot запущен!")
