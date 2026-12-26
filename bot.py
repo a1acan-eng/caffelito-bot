@@ -9877,6 +9877,54 @@ def xfer_owner_change(db, owner_id, xid, amount=None, note=None, cancel=False):
     return True, "", db.execute("SELECT * FROM xfers WHERE id=?", (int(xid),)).fetchone()
 
 
+def close_to_shift(db, shift_row):
+    """Bu vardiyanın kapanışı kime devredildi → o kişinin aynı şubedeki AÇIK vardiyası (yoksa None)."""
+    try:
+        sh = dict(shift_row)
+        v = db.execute("SELECT val FROM meta WHERE k=?", (f"close_to_{int(sh['id'])}",)).fetchone()
+        if not v or not int(v["val"] or 0):
+            return None
+        t = db.execute("SELECT * FROM shifts WHERE id=? AND end_time IS NULL", (int(v["val"]),)).fetchone()
+        return t if t and int(t["branch_id"] or 1) == int(sh.get("branch_id") or 1) else None
+    except Exception as e:
+        logger.warning(f"close_to_shift: {e}")
+        return None
+
+
+def close_received_from(db, shift_row):
+    """Kapanışını BU vardiyaya bırakanların adları (henüz açık ya da «yalnız saat» kapatmış)."""
+    out, sid = [], int(shift_row["id"])
+    for r in db.execute("SELECT s.id, s.user_id, s.end_time, s.par_light, s.par_by, s.par_with FROM shifts s "
+                        "WHERE s.user_id<>? AND COALESCE(s.branch_id,1)=? ORDER BY s.id DESC LIMIT 60",
+                        (int(shift_row["user_id"]), int(shift_row["branch_id"] or 1))).fetchall():
+        if r["end_time"] is None:
+            v = db.execute("SELECT val FROM meta WHERE k=?", (f"close_to_{int(r['id'])}",)).fetchone()
+            hit = bool(v and str(v["val"]) == str(sid))
+        else:
+            hit = int(r["par_light"] or 0) == 1 and not r["par_by"] and f",{sid}," in str(r["par_with"] or "")
+        if hit:
+            out.append(display_name_for(db, int(r["user_id"]), fallback="?"))
+    return out
+
+
+def close_peers(db, user_id):
+    """Kapanışı devredebileceğim kişiler: ŞU AN aynı şubede vardiyada olan baristalar."""
+    a = get_active_shift(db, int(user_id))
+    if not a or not ho_shift_is_barista(db, a) or branch_brand(db, a["branch_id"]) == "global":
+        return []
+    return [{"id": int(r["user_id"]), "n": display_name_for(db, int(r["user_id"]), fallback="?")}
+            for r in db.execute("SELECT * FROM shifts WHERE end_time IS NULL AND start_time IS NOT NULL AND user_id<>? "
+                                "AND COALESCE(branch_id,1)=? ORDER BY start_time",
+                                (int(user_id), int(a["branch_id"] or 1))).fetchall()
+            if ho_shift_is_barista(db, r)]
+
+
+def close_to_info(db, user_id):
+    a = get_active_shift(db, int(user_id))
+    t = close_to_shift(db, a) if a else None
+    return {"id": int(t["user_id"]), "n": display_name_for(db, int(t["user_id"]), fallback="?")} if t else None
+
+
 def par_open_partners(db, shift_row):
     """Bu vardiyanın şubesinde HÂLÂ AÇIK başka barista vardiyaları (asistan/stajyer
     yuvası sayılmaz). Kişi kendisi asistansa boş liste — onun kapanışı zaten hafif."""
@@ -9896,6 +9944,18 @@ def par_open_partners(db, shift_row):
                             (int(sh["user_id"]), int(bid or 1))).fetchall():
             if par_group(r) == g and ho_shift_is_barista(db, r):
                 out.append(r)
+        # «Передать закрытие» (owner 2026-12-26): kasayı devralan kişi de напарник gibidir —
+        # devreden yalnız saatini kapatır, bardak/kasa/gider devralanda.
+        t = close_to_shift(db, sh)
+        if t is not None:
+            have = {int(r["id"]) for r in out}
+            for r in [t] + [x for x in db.execute(
+                    "SELECT * FROM shifts WHERE end_time IS NULL AND user_id<>? AND COALESCE(branch_id,1)=?",
+                    (int(sh["user_id"]), int(bid or 1))).fetchall()
+                    if par_group(x) == par_group(t) and ho_shift_is_barista(db, x)]:
+                if int(r["id"]) not in have:
+                    have.add(int(r["id"]))
+                    out.append(r)
         return out
     except Exception as e:
         logger.warning(f"par_open_partners: {e}")
@@ -12358,6 +12418,8 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"slots={quote(json.dumps(slots_out, ensure_ascii=False))}",
         f"on_now={quote(json.dumps(on_now_rows(db, user_id), ensure_ascii=False))}",
         f"par_mate={quote(json.dumps(_par_mate_names(db, user_id), ensure_ascii=False))}",
+        f"close_peers={quote(json.dumps(close_peers(db, user_id), ensure_ascii=False))}",
+        f"close_to={quote(json.dumps(close_to_info(db, user_id), ensure_ascii=False))}",
         f"asst_kasa={_asst_kasa_now(db, user_id)}",
         f"my_prof={quote(json.dumps(my_profile(db, user_id, role), ensure_ascii=False))}",
         f"xfers={quote(json.dumps(xfer_rows(db, user_id, role), ensure_ascii=False))}",
@@ -18634,20 +18696,38 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 target_id = int(data.get("target") or 0)
             except Exception:
                 target_id = 0
+            async def _tr_no(m):
+                context.result = {"ok": False, "error": m}
+                await update.message.reply_text("❌ " + m)
             _me_act = get_active_shift(db, user.id)
-            _bid = (_me_act["branch_id"] if _me_act else None) or acting_branch_id(db, user.id)
-            _cur_owner = closing_owner_uid(db, _bid)
-            if get_role(db, user.id) != "owner" and _cur_owner != user.id:
-                await update.message.reply_text("❌ Передать закрытие может только текущий ответственный или владелец.")
+            if not _me_act:
+                await _tr_no("У вас нет открытой смены."); return
+            _bid = _me_act["branch_id"] or acting_branch_id(db, user.id)
+            if not target_id:                      # geri al
+                _was = close_to_info(db, user.id)
+                db.execute("DELETE FROM meta WHERE k IN (?,?)", (f"close_to_{int(_me_act['id'])}", f"closing_owner_{int(_bid or 1)}"))
+                db.commit()
+                if _was:
+                    log_action(db, "transfer_closing", user.id, user.first_name, _was["id"], _was["n"],
+                               {"branch_id": int(_bid or 1), "cancel": 1})
+                    try:
+                        await context.bot.send_message(chat_id=_was["id"], text=f"↩️ {shown}: закрытие смены снова у меня.")
+                    except Exception:
+                        pass
+                context.result = {"ok": True, "to": None}
                 return
-            _t_act = get_active_shift(db, target_id) if target_id else None
+            _t_act = get_active_shift(db, target_id)
             if not _t_act:
-                await update.message.reply_text("❌ Сотрудник не на смене.")
-                return
-            _tbid = _t_act["branch_id"] or _bid
-            if int(_tbid or 1) != int(_bid or 1):
-                await update.message.reply_text("❌ Сотрудник работает в другом филиале.")
-                return
+                await _tr_no("Сотрудник не на смене."); return
+            if int(_t_act["branch_id"] or _bid or 1) != int(_bid or 1):
+                await _tr_no("Сотрудник работает в другом филиале."); return
+            if target_id not in {x["id"] for x in close_peers(db, user.id)}:
+                await _tr_no("Этому сотруднику нельзя передать кассу."); return
+            _rcv = close_received_from(db, _me_act)
+            if _rcv:
+                await _tr_no("Вам самим передали закрытие (" + ", ".join(_rcv) + ") — кассу закрываете вы."); return
+            db.execute("INSERT OR REPLACE INTO meta(k,val) VALUES(?,?)",
+                       (f"close_to_{int(_me_act['id'])}", str(int(_t_act["id"]))))
             _tnm = display_name_for(db, target_id, fallback="?")
             db.execute("INSERT OR REPLACE INTO meta(k,val) VALUES(?,?)",
                        (f"closing_owner_{int(_bid or 1)}",
@@ -18655,11 +18735,15 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             db.commit()
             log_action(db, "transfer_closing", user.id, user.first_name, target_id, _tnm,
                        {"branch_id": int(_bid or 1)})
-            await update.message.reply_text(f"🔄 Закрытие передано: *{_tnm}*", parse_mode="Markdown")
+            context.result = {"ok": True, "to": {"id": target_id, "n": _tnm}}
+            await update.message.reply_text(
+                f"🔄 Закрытие передано: *{md_safe(_tnm)}*.\nСвою смену закройте сами — только часы, без стаканов и кассы.",
+                parse_mode="Markdown")
             try:
                 await context.bot.send_message(
                     chat_id=target_id,
-                    text="🔄 Вам передали закрытие смены. Теперь стаканы/кассу/отчёт закрываете вы.")
+                    text=f"🔄 {shown} передал(а) вам закрытие смены. Стаканы, кассу и расходы за обоих закрываете вы. "
+                         "Бонус за стаканы — по правилам общей смены.")
             except Exception:
                 pass
 
