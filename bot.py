@@ -1637,6 +1637,7 @@ def brand_filter_payload(db, uid, payload):
     from urllib.parse import quote, unquote
     try:
         brand = view_brand(db, uid)
+        _own = get_role(db, uid) == "owner"
         B = brand_branch_ids(db, brand)
         U = brand_user_ids(db, brand)
         D = {int(r["user_id"]) for r in db.execute("SELECT user_id FROM users WHERE COALESCE(dual_brand,0)=1").fetchall()}
@@ -1697,8 +1698,10 @@ def brand_filter_payload(db, uid, payload):
             # Öbür franchise'ın şablonu (x=1) yalnız «nerede çalışıyor» yazısı için; seçilemez.
             return {c: (x if not isinstance(x, dict) or "bid" not in x or inB(x["bid"]) else dict(x, x=1))
                     for c, x in v.items()
-                    if not isinstance(x, dict) or "bid" not in x or inB(x["bid"]) or c in DC}
+                    if not isinstance(x, dict) or "bid" not in x or inB(x["bid"]) or c in DC or _own}
         if k == "shift_grid" and isinstance(v, dict):
+            if _own:
+                return v      # owner iki franchise'ın tablosunu da görür (ikinci sayfa — sched_x)
             return {c: x for c, x in v.items() if not str(c).split("-")[0].isdigit() or inU(str(c).split("-")[0])}
         if k == "shift_rules" and isinstance(v, dict):
             v = dict(v)
@@ -1736,6 +1739,7 @@ def brand_filter_payload(db, uid, payload):
                 v["guests"] = flist(v["guests"])
             return v
         return v
+    raw = {}
     KEYS = {"sal_cats", "branches", "roster", "att", "open_shifts", "adv_pend", "kasa_reports", "baristas", "kasa_index",
             "shift_tpl", "shift_grid", "shift_rules", "slots", "cov_dash", "rep", "cps", "gdebt"}
     out = []
@@ -1747,10 +1751,28 @@ def brand_filter_payload(db, uid, payload):
         if k in KEYS and v:
             try:
                 j = json.loads(unquote(v))
+                if _own and k in ("branches", "roster", "att", "shift_rules"):
+                    raw[k] = json.loads(json.dumps(j))
                 part = k + "=" + quote(json.dumps(fix(k, j), ensure_ascii=False))
             except Exception as e:
                 logger.warning(f"brand filter {k}: {e}")
         out.append(part)
+    if _own:
+        # Büyük tablonun ikinci sayfası (owner 2026-12-27): DİĞER franchise'ın haftalık planı.
+        try:
+            ob = next(b for b in BRANDS if b != brand)
+            OB = brand_branch_ids(db, ob)
+            ib = lambda x: int(x or 0) in OB
+            sx = {"brand": ob,
+                  "branches": [{k: b.get(k) for k in ("id", "name", "active", "ready", "brand")}
+                               for b in raw.get("branches") or [] if ib(b.get("id"))],
+                  "roster": [(x if ib(x.get("bid")) else dict(x, dual=1)) for x in raw.get("roster") or []
+                             if ib(x.get("bid")) or int(x.get("id") or 0) in D],
+                  "att": [x for x in raw.get("att") or [] if ib(x.get("bid"))],
+                  "caps": {c: x for c, x in ((raw.get("shift_rules") or {}).get("caps") or {}).items() if ib(c)}}
+            out.append("sched_x=" + quote(json.dumps(sx, ensure_ascii=False)))
+        except Exception as e:
+            logger.warning(f"sched_x: {e}")
     out.append("brand=" + brand)
     out.append("gsince=" + quote(global_since(db)))
     out.append("mods=" + quote(json.dumps(brand_mods(db, brand))))
