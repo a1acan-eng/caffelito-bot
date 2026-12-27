@@ -6052,6 +6052,8 @@ def op_register(db, shift_row, why=None):
                     _why.append(f"для категории «{_cr['name']}» штраф за опоздание выключен"); return None
         except Exception:
             pass
+        if str(sh.get("note") or "").startswith(HS_NOTE):
+            _why.append("смена принята по передаче — опозданием не считается"); return None
         actual = datetime.fromisoformat(sh["start_time"])
         bid = int(sh.get("branch_id") or 0)
         if cfg["branches"] and bid not in [int(x) for x in cfg["branches"]]:
@@ -9919,6 +9921,101 @@ def close_peers(db, user_id):
             if ho_shift_is_barista(db, r)]
 
 
+HS_NOTE = "замена"      # vardiya devriyle açılan vardiyanın notu (açılış cezası uygulanmaz)
+
+
+def handover_peers(db, owner_id):
+    """Owner vardiyasını kime TAMAMEN devredebilir (owner 2026-12-26: «hasta oldum, Hasan yerime
+    geldi — benden çıkıp ona açılsın»): bu franchise'ın çalışanları. on=1 bu şubede zaten
+    vardiyada; el = başka şubede açık vardiyası var (önce kapatmalı)."""
+    a = get_active_shift(db, int(owner_id))
+    if not a or get_role(db, owner_id) != "owner":
+        return []
+    bid = int(a["branch_id"] or 1)
+    ids = brand_user_ids(db, branch_brand(db, bid))
+    out = []
+    for r in db.execute("SELECT user_id, role FROM users WHERE COALESCE(approved,0)=1 AND COALESCE(archived,0)=0 "
+                        "AND COALESCE(role,'') NOT IN ('owner','observer')").fetchall():
+        u = int(r["user_id"])
+        if u not in ids or u == int(owner_id) or user_suspended(db, u):
+            continue
+        if barista_pay_info(db, u, branch_id=bid).get("slot_role") == "observer":
+            continue
+        if branch_brand(db, bid) != user_home_brand(db, u) and not user_dual(db, u):
+            continue
+        t = get_active_shift(db, u)
+        here = bool(t and int(t["branch_id"] or 1) == bid)
+        out.append({"id": u, "n": display_name_for(db, u, fallback="?"), "on": 1 if here else 0,
+                    "el": "" if (not t or here) else ((get_branch(db, t["branch_id"]) or {}).get("name") or "?")})
+    return sorted(out, key=lambda x: (-x["on"], bool(x["el"]), x["n"].lower()))
+
+
+def shift_handover(db, active, target_id, at):
+    """`active` kapanır (yalnız saat), AYNI ANDA target'ın vardiyası açılır; bardak, kasa, gider ve
+    misafir kayıtları yeni vardiyaya kalır. Açılamazsa kapanış geri alınır. → (kapanan, açılan).
+    Target bu şubede vardiyasını ZATEN açtıysa yeni vardiya açılmaz, her şey o açık vardiyaya geçer."""
+    sid, uid, bid = int(active["id"]), int(active["user_id"]), int(active["branch_id"] or 1)
+    before = dict(active)
+    had = get_active_shift(db, target_id)
+    if had is not None and int(had["branch_id"] or 1) != bid:
+        raise RuntimeError("target is on shift elsewhere")
+    mates = [r for r in par_open_partners(db, active) if int(r["user_id"]) != int(target_id)]
+    cfg = op_cfg(db)
+    new = None
+    try:
+        closed = end_shift(db, uid, {}, "смена передана: " + display_name_for(db, target_id, fallback="?"),
+                           custom_end=at.isoformat())
+        # Hafif kapanış; par_with «0» → bardak bonusu devredene bölünmez, tamamı kapatanındır.
+        db.execute("UPDATE shifts SET par_light=1, par_with=',0,' WHERE id=?", (sid,))
+        if had is None:
+            new = start_shift(db, target_id, custom_start=at.isoformat(), branch_id=bid,
+                              note=HS_NOTE + ": " + display_name_for(db, uid, fallback="?"))
+        else:
+            new = had
+            # Erken gelişte başlangıç PLAN saatine (ileriye) çekilmiş olabilir → devir anından işler.
+            if (_iso_local(had["start_time"]) or at) > at:
+                db.execute("UPDATE shifts SET start_time=?, date=?, period=? WHERE id=?",
+                           (at.isoformat(), at.strftime("%Y-%m-%d"), at.strftime("%Y-%m"), int(had["id"])))
+        nid = int(new["id"])
+        if nid == sid or int(new["branch_id"] or 0) != bid:
+            raise RuntimeError("new shift mismatch")
+        # Planından erken gelse de saat devir anından ödenir; напарник varsa onun grubuna girer.
+        # (Önceden açmışsa: erken gelişin ücreti mevcut kuralla, devredenin çıkışından sayılır.)
+        if had is None:
+            db.execute("UPDATE shifts SET pay_full=1 WHERE id=?", (nid,))
+        if mates and par_group(new) != par_group(active):
+            db.execute("UPDATE shifts SET par_of=? WHERE id=?", (par_group(active), nid))
+        db.execute("UPDATE guest_tx SET shift_id=?, by_id=? WHERE shift_id=? AND by_id=? AND report_id IS NULL",
+                   (nid, int(target_id), sid, uid))
+        # Devredene daha önce bırakılmış kapanışlar da yeni kişiye geçer.
+        db.execute("UPDATE shifts SET par_with=par_with||? WHERE COALESCE(par_light,0)=1 AND par_by IS NULL "
+                   "AND par_with LIKE ?", (f"{nid},", f"%,{sid},%"))
+        db.execute("UPDATE meta SET val=? WHERE k LIKE 'close_to_%' AND val=?", (str(nid), str(sid)))
+        db.execute("DELETE FROM meta WHERE k=?", (f"close_to_{sid}",))
+        dual_enter_branch(db, target_id, bid)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if had is None and new is not None and int(new["id"]) != sid:
+            db.execute("DELETE FROM shifts WHERE id=?", (int(new["id"]),))
+        cols = [k for k in before if k != "id"]
+        db.execute(f"UPDATE shifts SET {','.join(k + '=?' for k in cols)} WHERE id=?",
+                   (*[before[k] for k in cols], sid))
+        shift_cash_drop(db, sid)
+        db.commit()
+        raise
+    # 1./2. vardiya devir satırı: eskisi kapanır, yeni kişi için kendi satırı açılır.
+    try:
+        if ho_enabled(cfg):
+            ho_free_approve(db, ho_row_for_shift(db, sid))
+            ho_on_shift_end(db, cfg, active, at)
+            ho_get_or_create(db, cfg, db.execute("SELECT * FROM shifts WHERE id=?", (nid,)).fetchone())
+    except Exception as e:
+        logger.warning(f"shift_handover ho: {e}")
+    return (db.execute("SELECT * FROM shifts WHERE id=?", (sid,)).fetchone(),
+            db.execute("SELECT * FROM shifts WHERE id=?", (nid,)).fetchone())
+
+
 def close_to_info(db, user_id):
     a = get_active_shift(db, int(user_id))
     t = close_to_shift(db, a) if a else None
@@ -12419,6 +12516,7 @@ def _build_hash_payload_inner(db, user_id, name, sel_period=None):
         f"on_now={quote(json.dumps(on_now_rows(db, user_id), ensure_ascii=False))}",
         f"par_mate={quote(json.dumps(_par_mate_names(db, user_id), ensure_ascii=False))}",
         f"close_peers={quote(json.dumps(close_peers(db, user_id), ensure_ascii=False))}",
+        f"ho_peers={quote(json.dumps(handover_peers(db, user_id), ensure_ascii=False))}",
         f"close_to={quote(json.dumps(close_to_info(db, user_id), ensure_ascii=False))}",
         f"asst_kasa={_asst_kasa_now(db, user_id)}",
         f"my_prof={quote(json.dumps(my_profile(db, user_id, role), ensure_ascii=False))}",
@@ -18686,6 +18784,61 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             await update.message.reply_text(
                 f"⚖️ Корректировка для *{_anm}*: {_sign}{fmt_sum(amount)} сум"
                 + (f"\n📝 {note}" if note else ""), parse_mode="Markdown")
+
+        elif action == "shift_handover":
+            # Owner vardiyasını TAMAMEN devreder: kendisininki kapanır, seçilen kişininki aynı anda açılır.
+            db = get_db()
+            async def _hs_no(m):
+                context.result = {"ok": False, "error": m}
+                await update.message.reply_text("❌ " + m)
+            if get_role(db, user.id) != "owner":
+                await _hs_no("Только владелец."); return
+            _hs_a = get_active_shift(db, user.id)
+            if not _hs_a:
+                await _hs_no("У вас нет открытой смены."); return
+            try:
+                _hs_t = int(data.get("target") or 0)
+            except Exception:
+                _hs_t = 0
+            _hs_p = next((x for x in handover_peers(db, user.id) if x["id"] == _hs_t), None)
+            if not _hs_p:
+                await _hs_no("Этому сотруднику нельзя передать смену в этом филиале."); return
+            if _hs_p["el"]:
+                await _hs_no(f"{_hs_p['n']}: открыта смена в «{_hs_p['el']}» — сначала её нужно закрыть."); return
+            _hs_at = datetime.now(TZ).replace(tzinfo=None)
+            try:
+                _hs_c, _hs_n = shift_handover(db, _hs_a, _hs_t, _hs_at)
+            except Exception as _e_hs:
+                logger.exception(f"shift_handover: {_e_hs}")
+                await _hs_no("Не удалось передать — ваша смена осталась открытой. Попробуйте ещё раз."); return
+            _hs_tm = _hs_at.strftime("%H:%M")
+            log_action(db, "shift_handover", user.id, user.first_name, _hs_t, _hs_p["n"],
+                       {"from_shift": int(_hs_c["id"]), "shift_id": int(_hs_n["id"]), "branch_id": int(_hs_n["branch_id"] or 0),
+                        "at": _hs_at.isoformat(), "hours": _hs_c["hours"], "rate": _hs_n["rate"]})
+            context.result = {"ok": True, "n": _hs_p["n"], "at": _hs_tm}
+            _hs_b = (get_branch(db, _hs_n["branch_id"]) or {}).get("name", "")
+            await update.message.reply_text(
+                f"🔄 Смена передана в {_hs_tm}: {_hs_p['n']}\n"
+                f"Ваша смена закрыта: {fmt_hm(_hs_c['hours'] or 0)} · {fmt_sum((_hs_c['total'] or 0) + (_hs_c['overtime'] or 0))} сум.\n"
+                f"Смена {_hs_p['n']} " + ("уже была открыта" if _hs_p["on"] else "открыта") + f": {_hs_n['cat_name'] or '—'} · {fmt_sum(_hs_n['rate'] or 0)}/ч. "
+                "Стаканы, кассу и расходы закроет он(а).")
+            try:
+                await context.bot.send_message(
+                    chat_id=_hs_t,
+                    text=f"🟢 {shown} передал(а) вам смену" + (f" · {_hs_b}" if _hs_b else "") + ".\n" + ("" if _hs_p["on"] else f"Ваша смена открыта с {_hs_tm}. ") +
+                         "Стаканы, кассу и расходы за весь день закрываете вы.")
+            except Exception:
+                pass
+            try:
+                from html import escape as _hs_e
+                _hs_g = resolve_group_id(db, user.id, context, branch_id=_hs_n["branch_id"])
+                if _hs_g:
+                    await context.bot.send_message(
+                        chat_id=int(_hs_g), parse_mode="HTML",
+                        text=f"🔄 <b>{_hs_e(shown)}</b> передал(а) смену → <b>{_hs_e(_hs_p['n'])}</b>\n"
+                             f"⏰ {_hs_at.strftime('%d.%m.%Y %H:%M')}\nСтаканы и кассу закроет: <b>{_hs_e(_hs_p['n'])}</b>")
+            except Exception as _e_hsg:
+                logger.warning(f"shift_handover group: {_e_hsg}")
 
         elif action == "transfer_closing":
             # Kapatma sorumluluğunu (closing owner) başka bir AKTİF çalışana devret.
