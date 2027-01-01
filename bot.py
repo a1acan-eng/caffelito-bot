@@ -5993,13 +5993,33 @@ def op_window_for(cfg, branch_id, when_dt, early_tol=60):
     return best if best else (None, None)
 
 
+def op_grid_plan(db, user_id, branch_id, when_dt, tpls=None):
+    """Owner'ın График'te BU kişiye BU şubede yazdığı vardiya → (başlangıç, bitiş, kod) ya da None.
+    Owner 2027-01-02: «shift'te hangi saati belirlediysem geç kalma ona göre» — 20:00 yazılmış
+    kişi 20:00'de açınca şubenin 16:45 penceresine göre ceza yedi. Gece vardiyası için dünkü
+    hücreye de bakılır; bitmiş vardiya sayılmaz; iki vardiyalı günde en yakın başlangıç."""
+    try:
+        cs = [c for c in cov_cells(db, when_dt.date() - timedelta(days=1), when_dt.date(),
+                                   uid=int(user_id or 0), branch_id=int(branch_id or 0), tpls=tpls)
+              if when_dt < c["e"]]
+        if not cs:
+            return None
+        c = min(cs, key=lambda x: abs((x["s"] - when_dt).total_seconds()))
+        return c["s"], c["e"], c["code"]
+    except Exception as e:
+        logger.warning(f"op_grid_plan {user_id}: {e}")
+        return None
+
+
 def op_planned(db, cfg, user_id, branch_id, when_dt, tpls=None):
     """Bu vardiya için planlı (başlangıç, bitiş, kaynak).
 
-    Öncelik: ŞUBE PENCERELERİ (owner 2026-09-17: «kim hangi saatte açarsa, en
-    yakın pencereye göre»). Pencere tanımlı değilse ESKİ yol: kişinin График
-    planı + owner'ın seçtiği şablonlar (`codes`). Böylece pencere girilmemiş
-    şubede hiçbir şey bozulmaz."""
+    Öncelik: kişinin bu şubedeki График hücresi (owner 2027-01-02). Hücre yoksa ŞUBE
+    PENCERELERİ (owner 2026-09-17: «kim hangi saatte açarsa, en yakın pencereye göre»),
+    o da yoksa ESKİ yol: График planı + owner'ın seçtiği şablonlar (`codes`)."""
+    gp = op_grid_plan(db, user_id, branch_id, when_dt, tpls)
+    if gp:
+        return gp[0], gp[1], "grid:" + gp[2]
     st, en = op_window_for(cfg, branch_id, when_dt)
     if st:
         return st, en, "window"
@@ -6093,7 +6113,11 @@ def op_register(db, shift_row, why=None):
         # Paralel GRUP üyesi (owner 2026-10-28): sabah grubuna katılan sabahçıdır —
         # planı kökün vardiya penceresi (07:00). 08:30'da gelen 90 dk geç.
         _pof = int(sh.get("par_of") or 0)
-        if _pof and _pof != sid:
+        # Kişinin KENDİ График saati her şeyden önce gelir (paralel grup ve devir satırı dahil).
+        _own = op_grid_plan(db, int(sh.get("user_id") or 0), bid, actual)
+        if _own:
+            sched, _pend, _src = _own[0], _own[1], "grid:" + _own[2]
+        elif _pof and _pof != sid:
             try:
                 _rt = db.execute("SELECT start_time FROM shifts WHERE id=?", (_pof,)).fetchone()
                 if _rt and _rt["start_time"]:
@@ -6103,20 +6127,21 @@ def op_register(db, shift_row, why=None):
             except Exception as _e_pof:
                 logger.warning(f"op_register par_of plan: {_e_pof}")
                 sched = None
+        _ho_open = False
         try:
-            if sched is None and not _par and ho_enabled(cfg) and not ho_solo(db, bid, actual) and ho_shift_is_barista(db, sh):
+            if not _par and ho_enabled(cfg) and not ho_solo(db, bid, actual) and ho_shift_is_barista(db, sh):
                 ho_void_non_barista(db)
                 _hr2 = db.execute(
                     "SELECT b2_start, sched_end FROM handover WHERE branch_id=? AND finalized=0 "
                     "AND user_id!=? ORDER BY id DESC LIMIT 1",
                     (bid, int(sh.get("user_id") or 0))).fetchone()
-                if _hr2:
+                _ho_open = _hr2 is not None
+                if _hr2 and sched is None:
                     sched = datetime.fromisoformat(_hr2["b2_start"])
                     _pend = datetime.fromisoformat(_hr2["sched_end"])
                     _src = "handover"
         except Exception as _e_hs:
             logger.warning(f"op_register handover plan: {_e_hs}")
-            sched = None
         if sched is None:
             sched, _pend, _src = op_planned(db, (dict(cfg, windows={}) if _par else cfg),
                                             int(sh.get("user_id") or 0), bid, actual)
@@ -6183,7 +6208,7 @@ def op_register(db, shift_row, why=None):
         # hala acik» her zaman dogru olurdu ve 2. baristayi hep affederdi. Plan
         # devir satirindan geliyorsa (ya da bildirimle olculuyorsa) muafiyet YOK.
         if (int(cfg.get("handover_waiver") or 0) and not _ho_extra_open
-                and not _by_notice and _src != "handover" and not (_pof and _pof != sid)):
+                and not _by_notice and _src != "handover" and not _ho_open and not (_pof and _pof != sid)):
             try:
                 _cut = sched + timedelta(minutes=_g)
                 _prole = str(sh.get("shift_role") or "barista")
@@ -6337,6 +6362,49 @@ def op_approve(db, rec_id, actor_id, actor_name, amount=None):
     return db.execute("SELECT * FROM opening_delays WHERE id=?", (int(rec_id),)).fetchone(), ""
 
 
+def op_recheck(db, days=45, apply=False, actor_id=0, actor_name="Nero"):
+    """Yazılmış açılış cezalarını График'teki kişisel saate göre yeniden ölç (owner 2027-01-02:
+    «o kadar ceza kesildi ki»). YALNIZ azaltır ya da iptal eder; График'te saati olmayan, önceden
+    haberli ve kilitli (alınmış) cezalara dokunmaz. Döner [{id, nm, d, plan, real, at, old, new, lock}]."""
+    out = []
+    since = (datetime.now(TZ) - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    for r in db.execute("SELECT * FROM opening_delays WHERE date>=? AND COALESCE(status,'')<>'rejected' "
+                        "AND COALESCE(code,'')<>'late_notice' ORDER BY id DESC", (since,)).fetchall():
+        try:
+            act = datetime.fromisoformat(r["actual"])
+            gp = op_grid_plan(db, int(r["user_id"]), int(r["branch_id"] or 0), act)
+            if not gp:
+                continue
+            late = max(0, int((act - gp[0]).total_seconds() // 60))
+            new = 0 if late <= int(r["grace_min"] or 0) else op_amount(late, int(r["rate_hour"] or 0))
+            old = int((r["amount"] if r["amount"] is not None else r["amount_calc"]) or 0)
+            if new >= old:
+                continue
+            it = {"id": int(r["id"]), "nm": r["user_name"] or "?", "d": act.strftime("%d.%m"),
+                  "plan": str(r["scheduled"])[11:16], "real": gp[0].strftime("%H:%M"), "at": act.strftime("%H:%M"),
+                  "old": old, "new": new, "lock": 1 if (r["fine_id"] and fine_locked(db, int(r["fine_id"]))) else 0}
+            if apply and not it["lock"]:
+                if not new:
+                    _, err = op_reject(db, it["id"], actor_id, actor_name)
+                    if err:
+                        continue
+                else:
+                    db.execute("UPDATE opening_delays SET scheduled=?, code=?, delay_min=?, charge_min=?, amount_calc=?, amount=? "
+                               "WHERE id=?", (gp[0].isoformat(), "grid:" + gp[2], late, late, new, new, it["id"]))
+                    if r["fine_id"]:
+                        nr = db.execute("SELECT * FROM opening_delays WHERE id=?", (it["id"],)).fetchone()
+                        db.execute("UPDATE fines SET amount=?, reason=? WHERE id=?", (new, op_reason(nr), int(r["fine_id"])))
+                        fine_to_owner_undo(db, int(r["fine_id"]))
+                        fine_to_owner(db, int(r["fine_id"]))
+                        carry_reduce(db, int(r["user_id"]), r["period"], old - new)
+                    db.commit()
+                log_action(db, "op_recheck", actor_id, actor_name, int(r["user_id"]), r["user_name"] or "", it)
+            out.append(it)
+        except Exception as e:
+            logger.warning(f"op_recheck {r['id']}: {e}")
+    return out
+
+
 def fine_locked(db, fine_id):
     """Ceza ALINDI mı (elden ya da maaşa geçirildi)? Alınan ceza kilitlidir:
     geri açılamaz, silinemez, yeniden hesaplanmaz (owner 2026-10-30)."""
@@ -6356,9 +6424,13 @@ def op_reject(db, rec_id, actor_id, actor_name):
     if row["fine_id"] and fine_locked(db, int(row["fine_id"])):
         return None, "Штраф уже получен — удалить или отменить нельзя."
     if row["fine_id"]:
+        _f = db.execute("SELECT user_id, amount, period FROM fines WHERE id=? AND type=?",
+                        (int(row["fine_id"]), OP_FINE_TYPE)).fetchone()
         fine_to_owner_undo(db, int(row["fine_id"]))
         db.execute("DELETE FROM fines WHERE id=? AND type=?",
                    (int(row["fine_id"]), OP_FINE_TYPE))
+        if _f:
+            carry_reduce(db, _f["user_id"], _f["period"], _f["amount"])
     db.execute("UPDATE opening_delays SET status='rejected', fine_id=NULL, "
                "decided_by=?, decided_by_name=?, decided_at=? WHERE id=?",
                (actor_id, actor_name or "", datetime.now(TZ).isoformat(), int(rec_id)))
@@ -6647,6 +6719,26 @@ def ho_anchor(db, user_id, start_dt):
     return start_dt
 
 
+def ho_plan(db, cfg, user_id, branch_id, st_dt):
+    """1. vardiyanın (başlangıç, bitiş, 2. vardiya başlangıcı|None). Owner График'te kişiye şube
+    penceresinden FARKLI saat yazdıysa (13:00–20:00) o saat geçerlidir ve 2. vardiya o gün bu
+    şubede sıradaki kişinin hücresidir; sıradaki yoksa devir yok. Aynıysa pencere kuralı."""
+    w = ho_windows_for_shift(cfg, branch_id, ho_anchor(db, user_id, st_dt))
+    gp = op_grid_plan(db, user_id, branch_id, st_dt)
+    if not gp:
+        return w
+    s, e, _c = gp
+    if w[0] and abs((w[0] - s).total_seconds()) <= 1800 and abs((w[1] - e).total_seconds()) <= 1800:
+        return w
+    try:
+        nx = sorted(c["s"] for c in cov_cells(db, s.date(), e.date(), branch_id=int(branch_id or 0))
+                    if c["uid"] != int(user_id or 0) and s + timedelta(hours=1) < c["s"] <= e < c["e"])
+    except Exception as ex:
+        logger.warning(f"ho_plan: {ex}")
+        nx = []
+    return s, e, (nx[0] if nx else None)
+
+
 def ho_row_misplaced(db, cfg, row):
     """Açık devir satırı kişinin planına göre YANLIŞ pencerede mi (ör. akşamcı için
     sabah devri)? Öyleyse satır silinmeli — sverхурочно / devir uygulanmaz."""
@@ -6656,9 +6748,9 @@ def ho_row_misplaced(db, cfg, row):
             return False
         st_dt = datetime.fromisoformat(sh["start_time"])
         anc = ho_anchor(db, int(sh["user_id"]), st_dt)
-        if anc == st_dt:
+        if anc == st_dt and not op_grid_plan(db, int(sh["user_id"]), int(row["branch_id"] or 0), st_dt):
             return False
-        st, en, b2 = ho_windows_for_shift(cfg, int(row["branch_id"] or 0), anc)
+        st, en, b2 = ho_plan(db, cfg, int(sh["user_id"]), int(row["branch_id"] or 0), st_dt)
         return (not st) or (not b2) or st.isoformat() != str(row["sched_start"])
     except Exception as e:
         logger.warning(f"ho_row_misplaced: {e}")
@@ -6686,7 +6778,7 @@ def ho_get_or_create(db, cfg, sh):
     bid = int(sh.get("branch_id") or 0)
     if ho_solo(db, bid, st_dt):
         return None                      # «один за двоих» — devir yok
-    st, en, b2 = ho_windows_for_shift(cfg, bid, ho_anchor(db, int(sh.get("user_id") or 0), st_dt))
+    st, en, b2 = ho_plan(db, cfg, int(sh.get("user_id") or 0), bid, st_dt)
     if not st or not b2:
         return None
     nm = display_name_for(db, int(sh.get("user_id") or 0), fallback="?")
@@ -8010,6 +8102,35 @@ def carry_debt(db, user_id, period=None):
         except Exception:
             pass
     return total
+
+
+def carry_reduce(db, user_id, period, amount):
+    """`period` ayındaki bir kesinti (ceza) `amount` kadar KALKTI. O ayın borcu sonraki aya
+    devredilmişse devir çifti de o kadar küçülür — yoksa kalkan ceza «Долг за …» olarak kalırdı.
+    Borç elle silindiyse (affedildiyse) yalnız eski aydaki eşi küçülür — aynı para hem af hem
+    ceza iptali olarak iki kez verilmesin. Döner: azalan borç."""
+    tag, left = f"[perenos:{period}]", int(amount or 0)
+    if left <= 0:
+        return 0
+    rows = db.execute("SELECT id, amount, period FROM adjustments WHERE user_id=? AND note LIKE ?",
+                      (int(user_id), f"%{tag}%")).fetchall()
+    neg = next((r for r in rows if int(r["amount"] or 0) < 0), None)
+    pos = next((r for r in rows if int(r["amount"] or 0) > 0), None)
+    if not pos:
+        return 0
+    cut = min(left, int(pos["amount"]), *([-int(neg["amount"])] if neg else []))
+    for r, sg in ((neg, -1), (pos, 1)):
+        if r is None:
+            continue
+        rest = abs(int(r["amount"])) - cut
+        if rest <= 0:
+            db.execute("DELETE FROM adjustments WHERE id=?", (int(r["id"]),))
+        else:
+            db.execute("UPDATE adjustments SET amount=? WHERE id=?", (sg * rest, int(r["id"])))
+    db.commit()
+    if neg:
+        carry_reduce(db, user_id, str(neg["period"]), cut)     # o ay da devredildiyse zincir
+    return cut
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -9690,8 +9811,9 @@ def staff_history(db, uid, period):
     Döner {period, sum, items[{at, k, t, s, a}]} — a: maaşa etkisi (+/−) ya da None (bilgi)."""
     uid = int(uid)
     items = []
-    def add(at, k, t, s_="", a=None, info=None):
-        items.append({"at": str(at or ""), "k": k, "t": t, "s": s_, "a": a, "i": info})
+    def add(at, k, t, s_="", a=None, info=None, dk="", rid=0):
+        # dk/id: owner'ın «История»dan silebileceği kayıt (ceza, elle düzeltme, devreden borç).
+        items.append({"at": str(at or ""), "k": k, "t": t, "s": s_, "a": a, "i": info, "dk": dk, "id": int(rid or 0)})
     def hm(v):
         try:
             return datetime.fromisoformat(str(v)).strftime("%H:%M")
@@ -9823,14 +9945,20 @@ def staff_history(db, uid, period):
             " · ".join(x for x in [r["status"] or "", r["reason"] or ""] if x), None, int(r["amount"] or 0))
     # Cezalar / чаевые / düzeltmeler (transferler dahil)
     for r in db.execute("SELECT * FROM fines WHERE user_id=? AND period=?", (uid, period)).fetchall():
-        add(r["created_at"], "fine", "Штраф", r["reason"] or "", -int(r["amount"] or 0))
+        add(r["created_at"], "fine", "Штраф", r["reason"] or "", -int(r["amount"] or 0),
+            dk="" if int(r["settled"] or 0) else "fine", rid=r["id"])
     for r in db.execute("SELECT * FROM tips WHERE user_id=? AND period=?", (uid, period)).fetchall():
         add(r["created_at"], "tip", "Чаевые", r["note"] or "", int(r["amount"] or 0))
     for r in db.execute("SELECT * FROM adjustments WHERE user_id=? AND period=?", (uid, period)).fetchall():
         nt = r["note"] or ""
-        add(r["created_at"], "xfer" if nt.startswith("Перевод") else "adj",
-            nt.split(" · ")[0] if nt.startswith("Перевод") else "Корректировка",
-            " · ".join(nt.split(" · ")[1:]) if nt.startswith("Перевод") else nt, int(r["amount"] or 0))
+        _pn, _amt = "[perenos:" in nt, int(r["amount"] or 0)
+        _xf = nt.startswith("Перевод")
+        _can = not _xf and ((_pn and _amt < 0) or not re.search(r"\[[^\]]*\]", nt))
+        if _pn:
+            nt = re.sub(r"\s*\[perenos:[^\]]*\]", "", nt)
+        add(r["created_at"], "xfer" if _xf else "adj",
+            nt.split(" · ")[0] if _xf else ("Долг с прошлого месяца" if _pn and _amt < 0 else "Корректировка"),
+            " · ".join(nt.split(" · ")[1:]) if _xf else nt, _amt, dk="adjustment" if _can else "", rid=r["id"])
     # Rezerv (iptal edilenler hariç)
     try:
         for r in db.execute("SELECT * FROM reserve_tx WHERE user_id=? AND period=? AND COALESCE(voided,0)=0",
@@ -15378,6 +15506,10 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                             and not ho_call_accepted_for(db, _erow, user.id)):
                         _b2s = datetime.fromisoformat(_erow["b2_start"])
                         _want = _parse_user_time(custom_start) or datetime.now(TZ).replace(tzinfo=None)
+                        # Kişinin График saati varsa erken/geç ONA göre (13:00 yazılan 16:45'i beklemez).
+                        _gp_e = op_grid_plan(db, user.id, int(_bid_chk or 0), _want)
+                        if _gp_e:
+                            _b2s = _gp_e[0]
                         if _want < _b2s:
                             _early_real = _want
                             _early_plan = _b2s
@@ -19151,6 +19283,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
             # Owner: Отчёт odalarından tek kayıt sil (maaşa/kasaya yansır)
             db = get_db()
             if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}
                 await update.message.reply_text("❌ Только владелец.")
                 return
             kind = (data.get("kind") or "").strip()
@@ -19163,6 +19296,19 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     "adjustment": "adjustments"}
             tbl = _TBL.get(kind)
             if tbl and rid:
+                context.result = {"ok": True}
+                if kind == "adjustment":
+                    # Sistem kayıtları (transfer, ceza payı…) çiftlidir → silinmez. İSTİSNA: geçen aydan
+                    # devreden borç («Долг за …», owner 2027-01-02): silmek = borcu affetmek. Eski aydaki
+                    # eşi kalır, bu yüzden borç yeniden yazılmaz.
+                    _aj = db.execute("SELECT amount, note, user_id FROM adjustments WHERE id=?", (rid,)).fetchone()
+                    _an = str((_aj["note"] if _aj else "") or "")
+                    if _aj and re.search(r"\[[^\]]*\]", _an) and not ("[perenos:" in _an and int(_aj["amount"] or 0) < 0):
+                        context.result = {"ok": False, "error": "Это системная запись — её нельзя удалить отдельно."}
+                        return
+                    if _aj:
+                        log_action(db, "adjustment_deleted", user.id, user.first_name, _aj["user_id"],
+                                   display_name_for(db, _aj["user_id"], fallback="?"), {"amount": int(_aj["amount"] or 0), "note": _an})
                 try:
                     # VARDİYA siliniyorsa: o kapanışta KASADAN ödenen günlük bardak
                     # bonusunu da geri al. Yoksa kazanç kayboluyor ama «ödendi»
@@ -19177,6 +19323,7 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                     # Ceza siliniyorsa owner'a yazilan ALACAK da geri alinir,
                     # yoksa ceza yokken para owner'da kalirdi.
                     if kind == "fine" and fine_locked(db, rid):
+                        context.result = {"ok": False, "error": "Штраф уже получен — удалить нельзя."}
                         await update.message.reply_text("🔒 Штраф уже получен — удалить нельзя.")
                         return
                     if kind == "fine":
@@ -19189,6 +19336,9 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                             op_reject(db, int(_opr["id"]), user.id, user.first_name or "")
                         else:
                             fine_to_owner_undo(db, rid)
+                            _fd = db.execute("SELECT user_id, amount, period FROM fines WHERE id=?", (rid,)).fetchone()
+                            if _fd:
+                                carry_reduce(db, _fd["user_id"], _fd["period"], _fd["amount"])
                     db.execute(f"DELETE FROM {tbl} WHERE id=?", (rid,))
                     db.commit()
                     log_action(db, "delete_record", user.id, user.first_name, None, None, {"kind": kind, "id": rid})
@@ -20650,6 +20800,13 @@ async def _handle_webapp_data_inner(update: Update, context: ContextTypes.DEFAUL
                 logger.warning(f"op_approve bildirim: {_e}")
             await update.message.reply_text(
                 f"✅ Штраф утверждён · {fmt_sum(_row['amount'])} сум")
+
+        elif action == "op_recheck":
+            db = get_db()
+            if get_role(db, user.id) != "owner":
+                context.result = {"ok": False, "error": "Только владелец."}; return
+            context.result = {"ok": True, "rows": op_recheck(db, apply=bool(data.get("apply")), actor_id=user.id,
+                                                             actor_name=user.first_name or "")}
 
         elif action == "op_reject":
             db = get_db()
